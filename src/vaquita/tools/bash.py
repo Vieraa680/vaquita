@@ -6,14 +6,19 @@ from vaquita.core.providers import ToolDefinition
 from vaquita.infrastructure.shell import execute_command
 from vaquita.tools.base import BaseTool
 
+_CMD_PREFIX = r"(?:^|[;&|]\s*)(?:(?:sudo|doas|env|command)(?:\s+(?:-\S+|[A-Za-z_]\w*=\S+))*\s+)*"
+
 _BLOCKED_PATTERNS = [
-    r"(?:^|[;&|]\s*)rm\s+.*-(?:[a-zA-Z]*r[a-zA-Z]*f|[a-zA-Z]*f[a-zA-Z]*r)\s+.*(?:/(?:bin|boot|dev|etc|home|lib|opt|proc|root|run|sbin|sys|tmp|usr|var)?|\~|\$HOME|\.|\.\.|\*|\.\*)(?:\s|/|$|\*)",
-    r"(?:^|[;&|]\s*)rm\s+(?:-[a-zA-Z]+\s+)*-(?:r|R|f)\b.*-(?:r|R|f)\b.*(?:/(?:bin|boot|dev|etc|home|lib|opt|proc|root|run|sbin|sys|tmp|usr|var)?|\~|\$HOME|\.|\.\.|\*|\.\*)(?:\s|/|$|\*)",
-    r"(?:^|[;&|]\s*)rm\s+.*--(?:recursive.*--force|force.*--recursive)\b",
-    r"(?:^|[;&|]\s*)mkfs\b",
-    r"(?:^|[;&|]\s*)dd\s+if=.*of=/dev/",
+    rf"{_CMD_PREFIX}rm\s+.*-(?:[a-zA-Z]*r[a-zA-Z]*f|[a-zA-Z]*f[a-zA-Z]*r)\s+.*(?:/(?:bin|boot|dev|etc|home|lib|opt|proc|root|run|sbin|sys|tmp|usr|var)?|\~|\$HOME|\.|\.\.|\*|\.\*)(?:\s|/|$|\*)",
+    rf"{_CMD_PREFIX}rm\s+(?:-[a-zA-Z]+\s+)*-(?:r|R|f)\b.*-(?:r|R|f)\b.*(?:/(?:bin|boot|dev|etc|home|lib|opt|proc|root|run|sbin|sys|tmp|usr|var)?|\~|\$HOME|\.|\.\.|\*|\.\*)(?:\s|/|$|\*)",
+    rf"{_CMD_PREFIX}rm\s+.*--(?:recursive.*--force|force.*--recursive)\b",
+    rf"{_CMD_PREFIX}mkfs(?:\.\w+)?\b",
+    rf"{_CMD_PREFIX}dd\s+if=.*of=/dev/",
+    r"(?:>|>>)\s*/dev/(?:sd[a-z]\d*|nvme\d+n\d+(?:p\d+)?|vd[a-z]\d*|hd[a-z]\d*|xvd[a-z]\d*|mmcblk\d+(?:p\d+)?)\b",
+    rf"{_CMD_PREFIX}chmod\s+(?:-\S+\s+)*(?:000|777)\s+/(?:bin|boot|dev|etc|lib|proc|root|sbin|sys|usr|var)?(?:\s|$)",
+    rf"{_CMD_PREFIX}(?:curl|wget)\b[^|;&\n]*\|\s*(?:(?:sudo|doas|env)\s+)*(?:sh|bash|zsh|dash)\b",
     r":\(\)\s*\{\s*:\s*\|\s*:\s*&\s*\}\s*;\s*:",
-    r"(?:^|[;&|]\s*)(?:shutdown|reboot|poweroff|init\s+0)\b",
+    rf"{_CMD_PREFIX}(?:shutdown|reboot|poweroff|init\s+0)\b",
 ]
 
 _MUTATING_PATTERNS = [

@@ -426,3 +426,41 @@ def test_agent_injects_relevant_episodic_memories_without_polluting_history() ->
     assert all("Relevant Episodic Memories" not in (m.content or "") for m in agent.history)
 
 
+def test_agent_recovers_when_tool_raises_type_or_value_error() -> None:
+    from typing import Any
+
+    class StrictTool(BaseTool):
+        @property
+        def definition(self) -> ToolDefinition:
+            return ToolDefinition(
+                name="strict_tool",
+                description="Tool with strict integer arg",
+                parameters={"type": "object"},
+            )
+
+        def _run(self, count: int = 1) -> str:
+            if not isinstance(count, int):
+                raise ValueError("count must be int")
+            return f"count={count}"
+
+        def execute(self, **kwargs: Any) -> str:
+            return self._run(**kwargs)
+
+    mock_provider = MagicMock()
+    bad_call = ToolCall(name="strict_tool", arguments={"unexpected": 1})
+    mock_provider.generate.side_effect = [
+        LLMResponse(text=None, tool_calls=[bad_call]),
+        LLMResponse(text="Recovered after invalid args"),
+    ]
+
+    agent = VaquitaAgent(provider=mock_provider, tools=[StrictTool()])
+    reply = agent.run("run strict tool")
+
+    assert reply == "Recovered after invalid args"
+    assert agent.provider is mock_provider
+    assert agent.router is None
+    tool_msgs = [m for m in agent.history if m.role == "tool"]
+    assert len(tool_msgs) == 1
+    assert "Error executing tool 'strict_tool':" in (tool_msgs[0].content or "")
+
+

@@ -189,6 +189,14 @@ class VaquitaAgent:
         return self._last_route
 
     @property
+    def provider(self) -> BaseLLMProvider:
+        return self._provider
+
+    @property
+    def router(self) -> BaseIntentRouter | None:
+        return self._router
+
+    @property
     def history(self) -> list[Message]:
         return list(self._history)
 
@@ -347,7 +355,10 @@ class VaquitaAgent:
                 if tool is None:
                     result_content = f"Error: Tool '{call.name}' is not registered."
                 else:
-                    result_content = tool.execute(**call.arguments)
+                    try:
+                        result_content = tool.execute(**call.arguments)
+                    except (TypeError, ValueError, OSError) as exc:
+                        result_content = f"Error executing tool '{call.name}': {exc}"
 
                 self._history.append(
                     Message(
