@@ -1,6 +1,7 @@
 const promptInput = document.getElementById("promptInput");
 const promptIcon = document.getElementById("promptIcon");
 const spinner = document.getElementById("spinner");
+const resetBtn = document.getElementById("resetBtn");
 const micBtn = document.getElementById("micBtn");
 const closeBtn = document.getElementById("closeBtn");
 const responsePanel = document.getElementById("responsePanel");
@@ -143,7 +144,7 @@ function updateFooter(intent) {
   }
 }
 
-async function streamQuery(prompt, onToken) {
+async function streamQuery(prompt, onToken, onToolCall) {
   const res = await fetch("http://127.0.0.1:8765/api/chat/stream", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
@@ -178,6 +179,8 @@ async function streamQuery(prompt, onToken) {
       const payload = JSON.parse(dataLine);
       if (eventType === "token" && payload.token) {
         onToken(payload.token);
+      } else if (eventType === "tool_call" && onToolCall) {
+        onToolCall(payload);
       } else if (eventType === "done") {
         finalResult = payload;
       } else if (eventType === "error") {
@@ -203,11 +206,21 @@ async function handleSubmit() {
   try {
     let result;
     try {
-      result = await streamQuery(query, (token) => {
-        accumulated += token;
-        responseContent.textContent = accumulated;
-        responsePanel.scrollTop = responsePanel.scrollHeight;
-      });
+      result = await streamQuery(
+        query,
+        (token) => {
+          accumulated += token;
+          responseContent.textContent = accumulated;
+          responsePanel.scrollTop = responsePanel.scrollHeight;
+        },
+        (toolPayload) => {
+          const toolName = toolPayload.name || "tool";
+          footerMeta.textContent = `ejecutando ${toolName}...`;
+          if (!accumulated) {
+            responseContent.textContent = `Ejecutando ${toolName}...`;
+          }
+        }
+      );
     } catch (_) {
       result = await invokeTauri("send_query", { prompt: query });
     }
@@ -225,6 +238,18 @@ async function handleSubmit() {
     footerMeta.textContent = "sin conexión";
     responseContent.innerHTML = formatError(String(err.message || err));
   }
+}
+
+async function handleReset() {
+  try {
+    await fetch("http://127.0.0.1:8765/api/reset", { method: "POST" });
+  } catch (_) {
+    // Ignore if daemon is unreachable
+  }
+  promptInput.value = "";
+  responseContent.textContent = "";
+  footerMeta.textContent = "sesión limpiada";
+  await hideResultsPanel();
 }
 
 async function handleVoiceRecord() {
@@ -283,8 +308,12 @@ window.addEventListener("keydown", (e) => {
   } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "m") {
     e.preventDefault();
     handleVoiceRecord();
+  } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "l") {
+    e.preventDefault();
+    handleReset();
   }
 });
 
+resetBtn.addEventListener("click", handleReset);
 micBtn.addEventListener("click", handleVoiceRecord);
 closeBtn.addEventListener("click", closeWindow);

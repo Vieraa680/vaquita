@@ -296,3 +296,52 @@ def test_main_teach_flag_adds_sample_and_retrains(capsys: pytest.CaptureFixture[
     )
     captured = capsys.readouterr()
     assert "Aprendido: 'tirame la posta de la memoria' -> sys_ram" in captured.out
+
+
+def test_main_version_flag(capsys: pytest.CaptureFixture[str]) -> None:
+    with pytest.raises(SystemExit) as exc_info:
+        main(["--version"])
+    assert exc_info.value.code == 0
+    assert "vaquita " in capsys.readouterr().out
+
+
+def test_daemon_rejects_mutating_command_without_stdin_prompt(capsys: pytest.CaptureFixture[str]) -> None:
+    from vaquita.interface.cli import _reject_mutating_in_daemon
+
+    with patch("builtins.input", side_effect=AssertionError("input() must not be called in daemon mode")):
+        assert _reject_mutating_in_daemon("rm -f /tmp/demo") is False
+    assert "Blocked mutating command" in capsys.readouterr().err
+
+
+def test_main_daemon_stream_prints_tool_call_events(capsys: pytest.CaptureFixture[str]) -> None:
+    from vaquita.core.agent import VaquitaAgent
+    from vaquita.core.providers import LLMResponse, ToolCall
+    from vaquita.interface.server import VaquitaServer
+    from vaquita.tools.base import BaseTool
+    from vaquita.core.providers import ToolDefinition
+
+    class DummyTool(BaseTool):
+        @property
+        def definition(self) -> ToolDefinition:
+            return ToolDefinition(name="bash", description="bash", parameters={"type": "object"})
+
+        def execute(self, **kwargs: object) -> str:
+            return "up 1 day"
+
+    mock_provider = MagicMock()
+    mock_provider.generate.side_effect = [
+        LLMResponse(text=None, tool_calls=[ToolCall(name="bash", arguments={"command": "uptime"})]),
+        LLMResponse(text="Uptime OK"),
+    ]
+    agent = VaquitaAgent(provider=mock_provider, tools=[DummyTool()])
+
+    server = VaquitaServer(agent_factory=lambda: agent, port=0)
+    server.start_background()
+    try:
+        code = main(["--port", str(server.port), "estado"])
+        assert code == 0
+        out = capsys.readouterr().out
+        assert "[bash] uptime" in out
+        assert "Uptime OK" in out
+    finally:
+        server.stop()

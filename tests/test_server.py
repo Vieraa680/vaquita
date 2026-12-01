@@ -1,4 +1,7 @@
+from concurrent.futures import ThreadPoolExecutor
 import json
+import threading
+import time
 from typing import Any
 from unittest.mock import MagicMock, patch
 import urllib.error
@@ -7,9 +10,12 @@ import urllib.request
 import pytest
 
 from vaquita.core.agent import VaquitaAgent
+from vaquita.core.providers import LLMResponse, ToolCall, ToolDefinition
 from vaquita.core.router import IntentRoute
-from vaquita.interface.server import VaquitaServer
+from vaquita.interface.server import VaquitaServer, get_package_version
 from vaquita.memory import UserProfileStore
+from vaquita.neural.router import NeuralIntentRouter
+from vaquita.tools.base import BaseTool
 
 
 def _request_json(
@@ -43,13 +49,27 @@ def test_server_health_and_options_endpoints() -> None:
         status, body = _request_json(f"{base_url}/api/health")
         assert status == 200
         assert body["status"] == "ok"
-        assert body["version"] == "0.1.0"
+        assert body["version"] == get_package_version()
 
-        # OPTIONS /api/chat (CORS preflight)
-        req = urllib.request.Request(f"{base_url}/api/chat", method="OPTIONS")
+        # OPTIONS /api/chat (allowed local origin CORS preflight)
+        req = urllib.request.Request(
+            f"{base_url}/api/chat",
+            headers={"Origin": "http://localhost:1420"},
+            method="OPTIONS",
+        )
         with urllib.request.urlopen(req) as resp:
             assert resp.status == 204
-            assert resp.headers.get("Access-Control-Allow-Origin") == "*"
+            assert resp.headers.get("Access-Control-Allow-Origin") == "http://localhost:1420"
+
+        # Untrusted external origin is rejected
+        bad_req = urllib.request.Request(
+            f"{base_url}/api/health",
+            headers={"Origin": "https://evil.example"},
+            method="GET",
+        )
+        with pytest.raises(urllib.error.HTTPError) as exc_info:
+            urllib.request.urlopen(bad_req)
+        assert exc_info.value.code == 403
     finally:
         server.stop()
 
@@ -177,5 +197,135 @@ def test_server_health_includes_provider_name() -> None:
         assert status == 200
         assert body["status"] == "ok"
         assert body["provider"] == "llamacpp"
+    finally:
+        server.stop()
+
+
+def test_server_rejects_oversized_payload() -> None:
+    mock_agent = MagicMock(spec=VaquitaAgent)
+    server = VaquitaServer(agent_factory=lambda: mock_agent, port=0)
+    server.start_background()
+    try:
+        oversized = {"prompt": "a" * (1024 * 1024 + 64)}
+        status, body = _request_json(
+            f"http://127.0.0.1:{server.port}/api/chat",
+            method="POST",
+            data=oversized,
+        )
+        assert status == 413
+        assert "maximum allowed size" in str(body["error"])
+    finally:
+        server.stop()
+
+
+def test_server_reset_and_teach_endpoints() -> None:
+    mock_router = MagicMock(spec=NeuralIntentRouter)
+    mock_agent = MagicMock(spec=VaquitaAgent)
+    mock_agent.router = mock_router
+
+    server = VaquitaServer(agent_factory=lambda: mock_agent, port=0)
+    server.start_background()
+    try:
+        base_url = f"http://127.0.0.1:{server.port}"
+        req = urllib.request.Request(f"{base_url}/api/reset", data=b"", method="POST")
+        with urllib.request.urlopen(req) as resp:
+            assert resp.status == 200
+            assert json.loads(resp.read().decode("utf-8"))["status"] == "ok"
+        mock_agent.reset.assert_called_once()
+
+        status, body = _request_json(
+            f"{base_url}/api/teach",
+            method="POST",
+            data={"intent": "sys_ram", "text": "como anda la ram"},
+        )
+        assert status == 200
+        assert body["intent"] == "sys_ram"
+        mock_router.add_samples.assert_called_once_with(
+            [("como anda la ram", "sys_ram")],
+            retrain=True,
+        )
+
+        mock_agent.router = None
+        status_no_router, _ = _request_json(
+            f"{base_url}/api/teach",
+            method="POST",
+            data={"intent": "sys_ram", "text": "otra frase"},
+        )
+        assert status_no_router == 501
+    finally:
+        server.stop()
+
+
+def test_server_chat_stream_emits_tool_call_events() -> None:
+    class EchoTool(BaseTool):
+        @property
+        def definition(self) -> ToolDefinition:
+            return ToolDefinition(
+                name="echo_tool",
+                description="Echo test tool",
+                parameters={"type": "object"},
+            )
+
+        def execute(self, **kwargs: Any) -> str:
+            return "echoed"
+
+    mock_provider = MagicMock()
+    mock_provider.generate.side_effect = [
+        LLMResponse(text=None, tool_calls=[ToolCall(name="echo_tool", arguments={"msg": "hi"})]),
+        LLMResponse(text="Listo"),
+    ]
+    agent = VaquitaAgent(provider=mock_provider, tools=[EchoTool()])
+
+    server = VaquitaServer(agent_factory=lambda: agent, port=0)
+    server.start_background()
+    try:
+        url = f"http://127.0.0.1:{server.port}/api/chat/stream"
+        req = urllib.request.Request(
+            url,
+            data=json.dumps({"prompt": "run echo"}).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with urllib.request.urlopen(req) as resp:
+            body = resp.read().decode("utf-8")
+        assert "event: tool_call" in body
+        assert '"name": "echo_tool"' in body
+        assert "event: done" in body
+        assert '"response": "Listo"' in body
+    finally:
+        server.stop()
+
+
+def test_server_serializes_concurrent_agent_calls() -> None:
+    active = 0
+    max_concurrent = 0
+    counter_lock = threading.Lock()
+
+    def fake_run(prompt: str) -> str:
+        nonlocal active, max_concurrent
+        with counter_lock:
+            active += 1
+            max_concurrent = max(max_concurrent, active)
+        time.sleep(0.03)
+        with counter_lock:
+            active -= 1
+        return f"ok:{prompt}"
+
+    mock_agent = MagicMock(spec=VaquitaAgent)
+    mock_agent.run.side_effect = fake_run
+    mock_agent.last_route = None
+
+    server = VaquitaServer(agent_factory=lambda: mock_agent, port=0)
+    server.start_background()
+    try:
+        url = f"http://127.0.0.1:{server.port}/api/chat"
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            futures = [
+                pool.submit(_request_json, url, "POST", {"prompt": f"q{i}"})
+                for i in range(4)
+            ]
+            results = [f.result() for f in futures]
+        assert all(status == 200 for status, _ in results)
+        assert max_concurrent == 1
     finally:
         server.stop()

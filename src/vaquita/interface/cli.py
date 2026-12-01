@@ -1,5 +1,5 @@
 import argparse
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 import json
 import os
 from pathlib import Path
@@ -68,6 +68,14 @@ def _confirm_command(command: str) -> bool:
         return False
 
 
+def _reject_mutating_in_daemon(command: str) -> bool:
+    print(
+        f"[daemon] Blocked mutating command '{command}' (start with --yes to auto-approve).",
+        file=sys.stderr,
+    )
+    return False
+
+
 def build_agent(
     provider_name: str | None = None,
     auto_approve: bool = False,
@@ -77,13 +85,14 @@ def build_agent(
     enable_reminders: bool = True,
     enable_file_tools: bool = True,
     enable_media_tools: bool = True,
+    confirm_fn: Callable[[str], bool] | None = None,
 ) -> VaquitaAgent:
     from vaquita.factory import create_agent
 
-    confirm_fn = None if auto_approve else _confirm_command
+    resolved_confirm = None if auto_approve else (confirm_fn or _confirm_command)
     return create_agent(
         provider_name=provider_name,
-        confirm_fn=confirm_fn,
+        confirm_fn=resolved_confirm,
         on_tool_execute=_log_tool_call,
         enable_router=enable_router,
         on_intent=_log_intent,
@@ -144,6 +153,12 @@ def _try_daemon_stream(
                     if token:
                         streamed = True
                         print(token, end="", flush=True)
+                elif current_event == "tool_call":
+                    tool_name = str(payload.get("name", "tool"))
+                    args_obj = payload.get("arguments")
+                    cmd = args_obj.get("command", "") if isinstance(args_obj, dict) else ""
+                    detail = cmd if cmd else args_obj
+                    print(f"[{tool_name}] {detail}")
                 elif current_event == "done":
                     if streamed:
                         print()
@@ -186,7 +201,7 @@ def _teach_intent(
 
 
 def _execute_and_print(agent: VaquitaAgent, prompt: str) -> None:
-    if isinstance(agent, VaquitaAgent) and isinstance(agent._provider, StreamingLLMProvider):
+    if isinstance(agent, VaquitaAgent) and isinstance(agent.provider, StreamingLLMProvider):
         streamed = False
 
         def on_token(token: str) -> None:
@@ -227,7 +242,7 @@ def run_interactive(agent: VaquitaAgent) -> None:
             if len(parts) < 3 or not parts[2].strip():
                 print("Uso: /teach <intent> <frase>", file=sys.stderr)
                 continue
-            _teach_intent(parts[1].strip(), parts[2].strip(), router=agent._router)
+            _teach_intent(parts[1].strip(), parts[2].strip(), router=agent.router)
             continue
 
         try:
@@ -275,6 +290,7 @@ def _run_serve(args: argparse.Namespace) -> int:
             auto_approve=args.yes,
             enable_router=args.router,
             enable_memory=args.memory,
+            confirm_fn=_reject_mutating_in_daemon,
         ),
         profile_store=profile_store,
         host=args.host,
@@ -343,6 +359,7 @@ def _run_listen(args: argparse.Namespace) -> int:
                     auto_approve=args.yes,
                     enable_router=args.router,
                     enable_memory=args.memory,
+                    confirm_fn=_reject_mutating_in_daemon,
                 )
             try:
                 resp = active_agent.run(evt.command)
@@ -361,11 +378,18 @@ def _run_listen(args: argparse.Namespace) -> int:
 
 
 def main(argv: Sequence[str] | None = None) -> int:
+    from vaquita.interface.server import get_package_version
+
     load_configuration()
 
     parser = argparse.ArgumentParser(
         prog="vaquita",
         description="Virtual Assistant Query & Utility Interface for Terminal Automation",
+    )
+    parser.add_argument(
+        "--version",
+        action="version",
+        version=f"%(prog)s {get_package_version()}",
     )
     parser.add_argument(
         "-y",

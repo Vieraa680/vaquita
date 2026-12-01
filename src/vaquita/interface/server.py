@@ -1,13 +1,17 @@
 import base64
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
+from contextlib import nullcontext
 from http import HTTPStatus
 import http.server
+import importlib.metadata
 import json
+import os
+import re
 import threading
 from typing import Any
 
 from vaquita.core.agent import VaquitaAgent
-from vaquita.core.providers import ProviderError
+from vaquita.core.providers import ProviderError, ToolCall
 from vaquita.core.voice import (
     BaseAudioRecorder,
     BaseAudioTranscriber,
@@ -15,6 +19,42 @@ from vaquita.core.voice import (
 )
 from vaquita.factory import create_audio_recorder, create_transcriber
 from vaquita.memory.base import BaseProfileStore
+from vaquita.neural.router import NeuralIntentRouter
+
+_MAX_JSON_BODY_BYTES = 1 * 1024 * 1024
+_MAX_VOICE_BODY_BYTES = 10 * 1024 * 1024
+_LOCAL_ORIGIN_RE = re.compile(
+    r"^https?://(?:localhost|127\.0\.0\.1|tauri\.localhost)(?::\d+)?$"
+)
+_DEFAULT_ALLOWED_ORIGINS = frozenset({"tauri://localhost", "https://tauri.localhost"})
+
+
+def get_package_version() -> str:
+    try:
+        return importlib.metadata.version("vaquita")
+    except importlib.metadata.PackageNotFoundError:
+        return "0.3.0"
+
+
+def _parse_allowed_origins(allowed_origins: Sequence[str] | None = None) -> frozenset[str]:
+    origins = set(_DEFAULT_ALLOWED_ORIGINS)
+    env_origins = os.getenv("VAQUITA_ALLOWED_ORIGINS", "")
+    for item in env_origins.split(","):
+        cleaned = item.strip()
+        if cleaned:
+            origins.add(cleaned)
+    if allowed_origins:
+        for item in allowed_origins:
+            cleaned = item.strip()
+            if cleaned:
+                origins.add(cleaned)
+    return frozenset(origins)
+
+
+def _is_origin_allowed(origin: str, extra_origins: frozenset[str]) -> bool:
+    if origin in extra_origins:
+        return True
+    return bool(_LOCAL_ORIGIN_RE.match(origin))
 
 
 class ServerError(Exception):
@@ -35,14 +75,17 @@ class VaquitaHTTPServer(http.server.ThreadingHTTPServer):
         transcriber: BaseAudioTranscriber | None = None,
         recorder: BaseAudioRecorder | None = None,
         provider_name: str | None = None,
+        allowed_origins: Sequence[str] | None = None,
     ) -> None:
         super().__init__(server_address, request_handler_class)
         self.agent_factory = agent_factory
         self.agent = agent_factory()
+        self.agent_lock = threading.Lock()
         self.profile_store = profile_store
         self.transcriber = transcriber or create_transcriber()
         self.recorder = recorder or create_audio_recorder()
         self.provider_name = provider_name
+        self.allowed_origins = _parse_allowed_origins(allowed_origins)
 
 
 class VaquitaRequestHandler(http.server.BaseHTTPRequestHandler):
@@ -50,31 +93,64 @@ class VaquitaRequestHandler(http.server.BaseHTTPRequestHandler):
 
     server: VaquitaHTTPServer
 
+    def _allowed_origin(self) -> str | None:
+        origin = self.headers.get("Origin")
+        if origin is None:
+            return None
+        if _is_origin_allowed(origin, self.server.allowed_origins):
+            return origin
+        return None
+
+    def _validate_origin(self) -> bool:
+        origin = self.headers.get("Origin")
+        if origin is not None and not _is_origin_allowed(origin, self.server.allowed_origins):
+            self._send_json(
+                {"error": "Origin not allowed."},
+                status=HTTPStatus.FORBIDDEN,
+                include_cors=False,
+            )
+            return False
+        return True
+
+    def _send_cors_headers(self) -> None:
+        origin = self._allowed_origin()
+        if origin is not None:
+            self.send_header("Access-Control-Allow-Origin", origin)
+            self.send_header("Vary", "Origin")
+            self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+            self.send_header("Access-Control-Allow-Headers", "Content-Type")
+
     def _send_json(
         self,
         data: dict[str, Any],
         status: HTTPStatus = HTTPStatus.OK,
+        include_cors: bool = True,
     ) -> None:
         payload = json.dumps(data).encode("utf-8")
         self.send_response(status)
         self.send_header("Content-Type", "application/json; charset=utf-8")
         self.send_header("Content-Length", str(len(payload)))
-        self.send_header("Access-Control-Allow-Origin", "*")
-        self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
-        self.send_header("Access-Control-Allow-Headers", "Content-Type")
+        if include_cors:
+            self._send_cors_headers()
         self.end_headers()
         self.wfile.write(payload)
 
     def do_OPTIONS(self) -> None:
+        if not self._validate_origin():
+            return
         self.send_response(HTTPStatus.NO_CONTENT)
-        self.send_header("Access-Control-Allow-Origin", "*")
-        self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
-        self.send_header("Access-Control-Allow-Headers", "Content-Type")
+        self._send_cors_headers()
         self.end_headers()
 
     def do_GET(self) -> None:
+        if not self._validate_origin():
+            return
+
         if self.path == "/api/health":
-            payload: dict[str, Any] = {"status": "ok", "version": "0.1.0"}
+            payload: dict[str, Any] = {
+                "status": "ok",
+                "version": get_package_version(),
+            }
             if self.server.provider_name is not None:
                 payload["provider"] = self.server.provider_name
             self._send_json(payload)
@@ -92,31 +168,83 @@ class VaquitaRequestHandler(http.server.BaseHTTPRequestHandler):
             status=HTTPStatus.NOT_FOUND,
         )
 
+    def _read_json_body(self, max_bytes: int, *, allow_empty: bool = False) -> dict[str, Any] | None:
+        content_length_header = self.headers.get("Content-Length")
+        if not content_length_header:
+            if allow_empty:
+                return {}
+            self._send_json(
+                {"error": "Missing Content-Length header."},
+                status=HTTPStatus.BAD_REQUEST,
+            )
+            return None
+
+        try:
+            length = int(content_length_header)
+        except ValueError:
+            self._send_json(
+                {"error": "Invalid Content-Length header."},
+                status=HTTPStatus.BAD_REQUEST,
+            )
+            return None
+
+        if length < 0:
+            self._send_json(
+                {"error": "Invalid Content-Length header."},
+                status=HTTPStatus.BAD_REQUEST,
+            )
+            return None
+
+        if length > max_bytes:
+            self._send_json(
+                {"error": "Payload exceeds maximum allowed size."},
+                status=HTTPStatus.REQUEST_ENTITY_TOO_LARGE,
+            )
+            return None
+
+        if length == 0 and allow_empty:
+            return {}
+
+        try:
+            raw_body = self.rfile.read(length).decode("utf-8")
+            body = json.loads(raw_body)
+        except (UnicodeDecodeError, ValueError, json.JSONDecodeError):
+            self._send_json(
+                {"error": "Invalid JSON body."},
+                status=HTTPStatus.BAD_REQUEST,
+            )
+            return None
+
+        if not isinstance(body, dict):
+            self._send_json(
+                {"error": "JSON body must be an object."},
+                status=HTTPStatus.BAD_REQUEST,
+            )
+            return None
+        return body
+
     def do_POST(self) -> None:
-        if self.path not in ("/api/chat", "/api/chat/stream", "/api/voice"):
+        if not self._validate_origin():
+            return
+
+        if self.path not in ("/api/chat", "/api/chat/stream", "/api/voice", "/api/reset", "/api/teach"):
             self._send_json(
                 {"error": f"Endpoint '{self.path}' not found."},
                 status=HTTPStatus.NOT_FOUND,
             )
             return
 
-        content_length_header = self.headers.get("Content-Length")
-        if not content_length_header:
-            self._send_json(
-                {"error": "Missing Content-Length header."},
-                status=HTTPStatus.BAD_REQUEST,
-            )
+        max_bytes = _MAX_VOICE_BODY_BYTES if self.path == "/api/voice" else _MAX_JSON_BODY_BYTES
+        body = self._read_json_body(max_bytes, allow_empty=(self.path == "/api/reset"))
+        if body is None:
             return
 
-        try:
-            length = int(content_length_header)
-            raw_body = self.rfile.read(length).decode("utf-8")
-            body: dict[str, Any] = json.loads(raw_body)
-        except (ValueError, json.JSONDecodeError):
-            self._send_json(
-                {"error": "Invalid JSON body."},
-                status=HTTPStatus.BAD_REQUEST,
-            )
+        if self.path == "/api/reset":
+            self._handle_reset()
+            return
+
+        if self.path == "/api/teach":
+            self._handle_teach(body)
             return
 
         if self.path == "/api/voice":
@@ -134,6 +262,33 @@ class VaquitaRequestHandler(http.server.BaseHTTPRequestHandler):
         self.wfile.write(chunk)
         self.wfile.flush()
 
+    def _handle_reset(self) -> None:
+        with self.server.agent_lock:
+            self.server.agent.reset()
+        self._send_json({"status": "ok"})
+
+    def _handle_teach(self, body: dict[str, Any]) -> None:
+        intent = str(body.get("intent", "")).strip()
+        text = str(body.get("text", "")).strip()
+        if not intent or not text:
+            self._send_json(
+                {"error": "'intent' and 'text' fields are required."},
+                status=HTTPStatus.BAD_REQUEST,
+            )
+            return
+
+        router = getattr(self.server.agent, "router", None)
+        if not isinstance(router, NeuralIntentRouter):
+            self._send_json(
+                {"error": "Active router does not support continuous learning."},
+                status=HTTPStatus.NOT_IMPLEMENTED,
+            )
+            return
+
+        with self.server.agent_lock:
+            router.add_samples([(text, intent)], retrain=True)
+        self._send_json({"status": "ok", "intent": intent, "text": text})
+
     def _handle_chat_stream(self, body: dict[str, Any]) -> None:
         prompt = str(body.get("prompt", "")).strip()
         if not prompt:
@@ -146,15 +301,28 @@ class VaquitaRequestHandler(http.server.BaseHTTPRequestHandler):
         self.send_response(HTTPStatus.OK)
         self.send_header("Content-Type", "text/event-stream; charset=utf-8")
         self.send_header("Cache-Control", "no-cache")
-        self.send_header("Access-Control-Allow-Origin", "*")
+        self._send_cors_headers()
         self.end_headers()
 
         def on_token(token: str) -> None:
             self._send_sse_event("token", {"token": token})
 
+        def on_tool_call(call: ToolCall) -> None:
+            self._send_sse_event(
+                "tool_call",
+                {"name": call.name, "arguments": call.arguments},
+            )
+
         try:
-            response_text = self.server.agent.run_stream(prompt, on_token=on_token)
-            route = self.server.agent.last_route
+            with self.server.agent_lock:
+                listener_ctx = (
+                    self.server.agent.tool_listener(on_tool_call)
+                    if hasattr(self.server.agent, "tool_listener")
+                    else nullcontext()
+                )
+                with listener_ctx:
+                    response_text = self.server.agent.run_stream(prompt, on_token=on_token)
+                route = self.server.agent.last_route
             intent_data = {
                 "label": route.intent if route else "unknown",
                 "confidence": route.confidence if route else 0.0,
@@ -164,8 +332,13 @@ class VaquitaRequestHandler(http.server.BaseHTTPRequestHandler):
                 "done",
                 {"response": response_text, "intent": intent_data},
             )
+        except (BrokenPipeError, ConnectionResetError):
+            return
         except Exception as exc:
-            self._send_sse_event("error", {"error": str(exc)})
+            try:
+                self._send_sse_event("error", {"error": str(exc)})
+            except (BrokenPipeError, ConnectionResetError):
+                return
 
     def _handle_chat(self, body: dict[str, Any]) -> None:
         prompt = str(body.get("prompt", "")).strip()
@@ -177,8 +350,9 @@ class VaquitaRequestHandler(http.server.BaseHTTPRequestHandler):
             return
 
         try:
-            response_text = self.server.agent.run(prompt)
-            route = self.server.agent.last_route
+            with self.server.agent_lock:
+                response_text = self.server.agent.run(prompt)
+                route = self.server.agent.last_route
             intent_data = {
                 "label": route.intent if route else "unknown",
                 "confidence": route.confidence if route else 0.0,
@@ -227,8 +401,9 @@ class VaquitaRequestHandler(http.server.BaseHTTPRequestHandler):
                 )
                 return
 
-            response_text = self.server.agent.run(transcribed_prompt)
-            route = self.server.agent.last_route
+            with self.server.agent_lock:
+                response_text = self.server.agent.run(transcribed_prompt)
+                route = self.server.agent.last_route
             intent_data = {
                 "label": route.intent if route else "unknown",
                 "confidence": route.confidence if route else 0.0,
@@ -274,6 +449,7 @@ class VaquitaServer:
         transcriber: BaseAudioTranscriber | None = None,
         recorder: BaseAudioRecorder | None = None,
         provider_name: str | None = None,
+        allowed_origins: Sequence[str] | None = None,
     ) -> None:
         self.host = host
         self.port = port
@@ -282,6 +458,7 @@ class VaquitaServer:
         self.transcriber = transcriber
         self.recorder = recorder
         self.provider_name = provider_name
+        self.allowed_origins = allowed_origins
         self._httpd: VaquitaHTTPServer | None = None
         self._thread: threading.Thread | None = None
 
@@ -297,6 +474,7 @@ class VaquitaServer:
                 transcriber=self.transcriber,
                 recorder=self.recorder,
                 provider_name=self.provider_name,
+                allowed_origins=self.allowed_origins,
             )
             self.port = self._httpd.server_address[1]
         except OSError as exc:

@@ -27,6 +27,13 @@
       />
 
       <div class="bar-actions">
+        <button id="resetBtn" class="icon-btn" title="Limpiar sesión (Ctrl+L)" aria-label="Limpiar sesión">
+          <svg viewBox="0 0 24 24" width="15" height="15" stroke="currentColor" stroke-width="1.9" fill="none" stroke-linecap="round" stroke-linejoin="round">
+            <polyline points="1 4 1 10 7 10"></polyline>
+            <path d="M3.51 15a9 9 0 1 0 2.13-9.36L1 10"></path>
+          </svg>
+        </button>
+
         <button id="micBtn" class="icon-btn" title="Voz (Ctrl+M)" aria-label="Comando de voz">
           <svg viewBox="0 0 24 24" width="15" height="15" stroke="currentColor" stroke-width="1.9" fill="none" stroke-linecap="round" stroke-linejoin="round">
             <path d="M12 2a3 3 0 0 0-3 3v7a3 3 0 0 0 6 0V5a3 3 0 0 0-3-3Z"></path>
@@ -50,6 +57,7 @@
       <footer class="results-footer">
         <span class="footer-meta" id="footerMeta">vaquita</span>
         <div class="footer-hints">
+          <span><kbd>Ctrl</kbd>+<kbd>L</kbd> limpiar</span>
           <span><kbd>Ctrl</kbd>+<kbd>M</kbd> voz</span>
           <span><kbd>Esc</kbd> cerrar</span>
         </div>

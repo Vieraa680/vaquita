@@ -1,4 +1,5 @@
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterator, Sequence
+from contextlib import contextmanager
 from typing import Protocol, runtime_checkable
 
 from vaquita.core.fast_path import BaseFastPath
@@ -175,6 +176,7 @@ class VaquitaAgent:
         self._memory_limit = max(1, memory_limit)
         self._min_memory_score = min_memory_score
         self._last_route: IntentRoute | None = None
+        self._turn_tool_listener: Callable[[ToolCall], None] | None = None
         self._history: list[Message] = []
         self.reset()
 
@@ -195,6 +197,19 @@ class VaquitaAgent:
     @property
     def router(self) -> BaseIntentRouter | None:
         return self._router
+
+    @contextmanager
+    def tool_listener(
+        self,
+        callback: Callable[[ToolCall], None] | None,
+    ) -> Iterator[None]:
+        """Temporarily observe tool calls within the current turn."""
+        previous = self._turn_tool_listener
+        self._turn_tool_listener = callback
+        try:
+            yield
+        finally:
+            self._turn_tool_listener = previous
 
     @property
     def history(self) -> list[Message]:
@@ -350,6 +365,8 @@ class VaquitaAgent:
             for call in normalized_calls:
                 if self._on_tool_execute:
                     self._on_tool_execute(call)
+                if self._turn_tool_listener:
+                    self._turn_tool_listener(call)
 
                 tool = self._tools_map.get(call.name)
                 if tool is None:
