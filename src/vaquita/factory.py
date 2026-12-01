@@ -5,6 +5,7 @@ from pathlib import Path
 
 from vaquita.core.agent import VaquitaAgent, build_system_prompt
 from vaquita.core.fast_path import BaseFastPath
+from vaquita.core.notifications import BaseNotifier
 from vaquita.core.providers import (
     BaseLLMProvider,
     ProviderAuthError,
@@ -20,6 +21,7 @@ from vaquita.core.voice import (
 )
 from vaquita.infrastructure.fast_path import LocalFastPath
 from vaquita.infrastructure.host import detect_host
+from vaquita.infrastructure.notifications import LinuxDesktopNotifier
 from vaquita.infrastructure.openai_compat import OpenAICompatibleProvider
 from vaquita.infrastructure.voice import (
     GroqAudioTranscriber,
@@ -75,6 +77,10 @@ def create_episodic_memory(db_path: Path | str | None = None) -> BaseMemory:
 
 def create_reminder_store(db_path: Path | str | None = None) -> BaseReminderStore:
     return SQLiteReminderStore(db_path=db_path)
+
+
+def create_notifier() -> BaseNotifier:
+    return LinuxDesktopNotifier()
 
 
 def create_audio_recorder(sample_rate: int = 16000) -> BaseAudioRecorder:

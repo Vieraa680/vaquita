@@ -1,5 +1,6 @@
 from concurrent.futures import ThreadPoolExecutor
 import json
+from pathlib import Path
 import threading
 import time
 from typing import Any
@@ -327,5 +328,47 @@ def test_server_serializes_concurrent_agent_calls() -> None:
             results = [f.result() for f in futures]
         assert all(status == 200 for status, _ in results)
         assert max_concurrent == 1
+    finally:
+        server.stop()
+
+
+def test_server_reminders_endpoint_and_background_scheduler(tmp_path: Path) -> None:
+    from vaquita.tools.reminders import SQLiteReminderStore
+
+    store = SQLiteReminderStore(db_path=tmp_path / "reminders.db")
+    due = store.add("Revisar PR", "2020-01-01T00:00:00")
+    future = store.add("Futuro", "2099-01-01T00:00:00")
+
+    notified_event = threading.Event()
+    notified_messages: list[str] = []
+
+    class FakeNotifier:
+        def notify(self, title: str, message: str) -> bool:
+            notified_messages.append(f"{title}: {message}")
+            notified_event.set()
+            return True
+
+    mock_agent = MagicMock(spec=VaquitaAgent)
+    server = VaquitaServer(
+        agent_factory=lambda: mock_agent,
+        port=0,
+        reminder_store=store,
+        notifier=FakeNotifier(),
+        reminder_poll_seconds=0.05,
+    )
+    server.start_background()
+    try:
+        assert notified_event.wait(timeout=2.0)
+        assert notified_messages == ["Vaquita - Recordatorio: Revisar PR"]
+
+        base_url = f"http://127.0.0.1:{server.port}"
+        status, body = _request_json(f"{base_url}/api/reminders")
+        assert status == 200
+        assert [r["id"] for r in body["reminders"]] == [future.id]
+
+        status_all, body_all = _request_json(f"{base_url}/api/reminders?status=all")
+        assert status_all == 200
+        statuses = {r["id"]: r["status"] for r in body_all["reminders"]}
+        assert statuses == {due.id: "done", future.id: "pending"}
     finally:
         server.stop()

@@ -9,17 +9,20 @@ import os
 import re
 import threading
 from typing import Any
+import urllib.parse
 
 from vaquita.core.agent import VaquitaAgent
+from vaquita.core.notifications import BaseNotifier
 from vaquita.core.providers import ProviderError, ToolCall
 from vaquita.core.voice import (
     BaseAudioRecorder,
     BaseAudioTranscriber,
     VoiceError,
 )
-from vaquita.factory import create_audio_recorder, create_transcriber
+from vaquita.factory import create_audio_recorder, create_notifier, create_transcriber
 from vaquita.memory.base import BaseProfileStore
 from vaquita.neural.router import NeuralIntentRouter
+from vaquita.tools.reminders import BaseReminderStore, ReminderScheduler
 
 _MAX_JSON_BODY_BYTES = 1 * 1024 * 1024
 _MAX_VOICE_BODY_BYTES = 10 * 1024 * 1024
@@ -76,6 +79,7 @@ class VaquitaHTTPServer(http.server.ThreadingHTTPServer):
         recorder: BaseAudioRecorder | None = None,
         provider_name: str | None = None,
         allowed_origins: Sequence[str] | None = None,
+        reminder_store: BaseReminderStore | None = None,
     ) -> None:
         super().__init__(server_address, request_handler_class)
         self.agent_factory = agent_factory
@@ -86,6 +90,7 @@ class VaquitaHTTPServer(http.server.ThreadingHTTPServer):
         self.recorder = recorder or create_audio_recorder()
         self.provider_name = provider_name
         self.allowed_origins = _parse_allowed_origins(allowed_origins)
+        self.reminder_store = reminder_store
 
 
 class VaquitaRequestHandler(http.server.BaseHTTPRequestHandler):
@@ -146,7 +151,9 @@ class VaquitaRequestHandler(http.server.BaseHTTPRequestHandler):
         if not self._validate_origin():
             return
 
-        if self.path == "/api/health":
+        parsed = urllib.parse.urlsplit(self.path)
+
+        if parsed.path == "/api/health":
             payload: dict[str, Any] = {
                 "status": "ok",
                 "version": get_package_version(),
@@ -156,15 +163,40 @@ class VaquitaRequestHandler(http.server.BaseHTTPRequestHandler):
             self._send_json(payload)
             return
 
-        if self.path == "/api/profile":
+        if parsed.path == "/api/profile":
             store = self.server.profile_store
             facts = store.all_facts() if store else {}
             context = store.format_context() if store else ""
             self._send_json({"profile_context": context, "facts": facts})
             return
 
+        if parsed.path == "/api/reminders":
+            reminder_store = self.server.reminder_store
+            if reminder_store is None:
+                self._send_json({"reminders": []})
+                return
+            query = urllib.parse.parse_qs(parsed.query)
+            raw_status = query.get("status", ["pending"])[0].strip().lower()
+            status_filter: str | None = None if raw_status == "all" else (raw_status or "pending")
+            reminders = reminder_store.list_reminders(status=status_filter)
+            self._send_json(
+                {
+                    "reminders": [
+                        {
+                            "id": r.id,
+                            "message": r.message,
+                            "due_at": r.due_at,
+                            "status": r.status,
+                            "created_at": r.created_at,
+                        }
+                        for r in reminders
+                    ]
+                }
+            )
+            return
+
         self._send_json(
-            {"error": f"Endpoint '{self.path}' not found."},
+            {"error": f"Endpoint '{parsed.path}' not found."},
             status=HTTPStatus.NOT_FOUND,
         )
 
@@ -450,6 +482,9 @@ class VaquitaServer:
         recorder: BaseAudioRecorder | None = None,
         provider_name: str | None = None,
         allowed_origins: Sequence[str] | None = None,
+        reminder_store: BaseReminderStore | None = None,
+        notifier: BaseNotifier | None = None,
+        reminder_poll_seconds: float = 15.0,
     ) -> None:
         self.host = host
         self.port = port
@@ -459,8 +494,12 @@ class VaquitaServer:
         self.recorder = recorder
         self.provider_name = provider_name
         self.allowed_origins = allowed_origins
+        self.reminder_store = reminder_store
+        self.notifier = notifier
+        self.reminder_poll_seconds = reminder_poll_seconds
         self._httpd: VaquitaHTTPServer | None = None
         self._thread: threading.Thread | None = None
+        self._scheduler: ReminderScheduler | None = None
 
     def prepare(self) -> None:
         if self._httpd is not None:
@@ -475,8 +514,16 @@ class VaquitaServer:
                 recorder=self.recorder,
                 provider_name=self.provider_name,
                 allowed_origins=self.allowed_origins,
+                reminder_store=self.reminder_store,
             )
             self.port = self._httpd.server_address[1]
+            if self.reminder_store is not None:
+                resolved_notifier = self.notifier or create_notifier()
+                self._scheduler = ReminderScheduler(
+                    store=self.reminder_store,
+                    notifier=resolved_notifier,
+                    poll_interval=self.reminder_poll_seconds,
+                )
         except OSError as exc:
             if exc.errno == 98 or "address already in use" in str(exc).lower():
                 raise ServerError(
@@ -489,6 +536,8 @@ class VaquitaServer:
         self.prepare()
         if self._httpd is None:
             return
+        if self._scheduler is not None:
+            self._scheduler.start()
         self._thread = threading.Thread(
             target=self._httpd.serve_forever,
             daemon=True,
@@ -499,6 +548,8 @@ class VaquitaServer:
         self.prepare()
         if self._httpd is None:
             return
+        if self._scheduler is not None:
+            self._scheduler.start()
         print(f"Vaquita daemon running on http://{self.host}:{self.port} (Ctrl+C to stop)")
         try:
             self._httpd.serve_forever()
@@ -508,6 +559,9 @@ class VaquitaServer:
             self.stop()
 
     def stop(self) -> None:
+        if self._scheduler is not None:
+            self._scheduler.stop()
+            self._scheduler = None
         if self._httpd is not None:
             self._httpd.shutdown()
             self._httpd.server_close()

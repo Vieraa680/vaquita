@@ -86,10 +86,13 @@ def build_agent(
     enable_file_tools: bool = True,
     enable_media_tools: bool = True,
     confirm_fn: Callable[[str], bool] | None = None,
+    reminder_store: object | None = None,
 ) -> VaquitaAgent:
     from vaquita.factory import create_agent
+    from vaquita.tools.reminders import BaseReminderStore
 
     resolved_confirm = None if auto_approve else (confirm_fn or _confirm_command)
+    resolved_reminders = reminder_store if isinstance(reminder_store, BaseReminderStore) else None
     return create_agent(
         provider_name=provider_name,
         confirm_fn=resolved_confirm,
@@ -98,6 +101,7 @@ def build_agent(
         on_intent=_log_intent,
         enable_memory=enable_memory,
         enable_fast_path=enable_fast_path,
+        reminder_store=resolved_reminders,
         enable_reminders=enable_reminders,
         enable_file_tools=enable_file_tools,
         enable_media_tools=enable_media_tools,
@@ -279,10 +283,11 @@ def _init_wake_listener(args: argparse.Namespace) -> BaseWakeWordListener | None
 
 
 def _run_serve(args: argparse.Namespace) -> int:
-    from vaquita.factory import create_profile_store
+    from vaquita.factory import create_profile_store, create_reminder_store
     from vaquita.interface.server import ServerError, VaquitaServer
 
     profile_store = create_profile_store() if args.memory else None
+    reminder_store = create_reminder_store()
     active_provider = args.provider or os.getenv("VAQUITA_PROVIDER") or "groq"
     server = VaquitaServer(
         agent_factory=lambda: build_agent(
@@ -291,11 +296,13 @@ def _run_serve(args: argparse.Namespace) -> int:
             enable_router=args.router,
             enable_memory=args.memory,
             confirm_fn=_reject_mutating_in_daemon,
+            reminder_store=reminder_store,
         ),
         profile_store=profile_store,
         host=args.host,
         port=args.port,
         provider_name=active_provider,
+        reminder_store=reminder_store,
     )
 
     try:
