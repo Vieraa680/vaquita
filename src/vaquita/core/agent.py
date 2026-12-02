@@ -1,5 +1,6 @@
 from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager
+import re
 from typing import Protocol, runtime_checkable
 
 from vaquita.core.fast_path import BaseFastPath
@@ -12,7 +13,7 @@ from vaquita.core.providers import (
 )
 from vaquita.core.router import BaseIntentRouter, IntentRoute
 from vaquita.core.text_prep import QueryPreprocessResult, normalize_text, preprocess_query
-from vaquita.memory.base import BaseMemory
+from vaquita.memory.base import BaseMemory, BaseProfileStore
 from vaquita.tools.base import BaseTool
 
 DEFAULT_SYSTEM_PROMPT = (
@@ -39,20 +40,28 @@ def build_system_prompt(
     return "\n\n".join(parts)
 
 
-_MEMORY_CUES = (
-    "recuerda",
-    "recorda",
-    "recordar",
-    "acordate",
-    "acordar",
-    "olvides",
-    "memoria",
-    "guarda",
-    "me llamo",
-    "prefiero",
-    "soy ",
+_MEMORY_CUE_RE = re.compile(
+    r"\b(?:recuerda|recorda|recordar|acordate|acordar|olvides|memoria|guarda|me llamo|prefiero|soy)\b"
 )
 _MEMORY_TOOL_NAMES = frozenset({"remember_fact", "save_episode", "recall_memory"})
+_REMINDER_TOOL_NAMES = frozenset({"set_reminder", "list_reminders", "cancel_reminder"})
+_MEDIA_TOOL_NAMES = frozenset({"media_control"})
+_FILE_TOOL_NAMES = frozenset({"read_file", "search_files", "bash"})
+_INTENT_TOOL_ALLOWLIST: dict[str, frozenset[str]] = {
+    "agenda": _REMINDER_TOOL_NAMES,
+    "sys_media": _MEDIA_TOOL_NAMES,
+    "sys_files": _FILE_TOOL_NAMES,
+}
+_SPANISH_TOOL_CUES: dict[str, frozenset[str]] = {
+    "media_control": frozenset(
+        {"musica", "cancion", "tema", "volumen", "sonido", "audio", "pausa", "reproducir", "reproduce", "silencia", "mute", "siguiente", "anterior"}
+    ),
+    "set_reminder": frozenset(
+        {"recordatorio", "recordatorios", "alarma", "alarmas", "agenda", "timer", "temporizador", "avisame", "avisa", "cita"}
+    ),
+    "read_file": frozenset({"archivo", "archivos", "fichero", "leer", "lee", "lineas", "linea"}),
+    "search_files": frozenset({"archivo", "archivos", "busca", "buscar", "codigo", "carpeta", "directorio"}),
+}
 _TOOL_KEYWORD_STOPWORDS = frozenset(
     {
         "the",
@@ -109,6 +118,7 @@ class DefaultToolSelector:
                 for tok in tokens
                 if len(tok) >= 3 and tok not in _TOOL_KEYWORD_STOPWORDS
             )
+            keywords.update(_SPANISH_TOOL_CUES.get(tool.name, ()))
         return frozenset(keywords)
 
     def select(
@@ -124,8 +134,8 @@ class DefaultToolSelector:
         if route is None or not route.is_confident:
             return all_tools
 
-        lowered = user_input.lower()
-        has_memory_cue = any(cue in lowered for cue in _MEMORY_CUES)
+        normalized = normalize_text(user_input)
+        has_memory_cue = bool(_MEMORY_CUE_RE.search(normalized))
 
         if route.intent == "charla":
             if has_memory_cue:
@@ -133,10 +143,17 @@ class DefaultToolSelector:
                 return memory_tools if memory_tools else all_tools
             if route.confidence < self._charla_prune_threshold:
                 return all_tools
-            user_tokens = set(normalize_text(user_input).split())
+            user_tokens = set(normalized.split())
             if user_tokens & self._derive_tool_keywords(all_tools):
                 return all_tools
             return None
+
+        if route.intent in _INTENT_TOOL_ALLOWLIST:
+            allowed = set(_INTENT_TOOL_ALLOWLIST[route.intent])
+            if has_memory_cue:
+                allowed.update(_MEMORY_TOOL_NAMES)
+            selected = [t for t in all_tools if t.name in allowed]
+            return selected or all_tools
 
         if route.intent == "terminal" and not has_memory_cue:
             terminal_tools = [t for t in all_tools if t.name not in _MEMORY_TOOL_NAMES]
@@ -159,6 +176,7 @@ class VaquitaAgent:
         fast_path: BaseFastPath | None = None,
         tool_selector: BaseToolSelector | None = None,
         episodic_memory: BaseMemory | None = None,
+        profile_store: BaseProfileStore | None = None,
         memory_limit: int = 3,
         min_memory_score: float = 0.2,
     ) -> None:
@@ -173,6 +191,7 @@ class VaquitaAgent:
         self._fast_path = fast_path
         self._tool_selector: BaseToolSelector = tool_selector or DefaultToolSelector()
         self._episodic_memory = episodic_memory
+        self._profile_store = profile_store
         self._memory_limit = max(1, memory_limit)
         self._min_memory_score = min_memory_score
         self._last_route: IntentRoute | None = None
@@ -289,12 +308,25 @@ class VaquitaAgent:
             lines.append(f"- [{rec.category}] {rec.content}")
         return Message(role="system", content="\n".join(lines))
 
-    def _with_memory_context(self, memory_msg: Message | None) -> list[Message]:
+    def _retrieve_profile_message(self) -> Message | None:
+        if self._profile_store is None:
+            return None
+        ctx = self._profile_store.format_context().strip()
+        if not ctx:
+            return None
+        return Message(role="system", content=ctx)
+
+    def _with_runtime_context(
+        self,
+        profile_msg: Message | None,
+        memory_msg: Message | None,
+    ) -> list[Message]:
         messages = list(self._history)
-        if memory_msg is None:
-            return messages
         insert_idx = 1 if messages and messages[0].role == "system" else 0
-        messages.insert(insert_idx, memory_msg)
+        for extra_msg in (profile_msg, memory_msg):
+            if extra_msg is not None:
+                messages.insert(insert_idx, extra_msg)
+                insert_idx += 1
         return messages
 
     def run_stream(
@@ -321,7 +353,8 @@ class VaquitaAgent:
         memory_msg = self._retrieve_memory_message(user_input)
 
         for iteration in range(self._max_iterations):
-            turn_messages = self._with_memory_context(memory_msg)
+            profile_msg = self._retrieve_profile_message()
+            turn_messages = self._with_runtime_context(profile_msg, memory_msg)
             if on_token is not None and isinstance(self._provider, StreamingLLMProvider):
                 response = self._provider.generate_stream(
                     turn_messages,

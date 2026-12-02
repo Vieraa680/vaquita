@@ -220,7 +220,12 @@ def create_provider(provider_name: str | None = None) -> BaseLLMProvider:
     raise ValueError(f"Unknown provider '{selected}'. Supported: groq, nvidia, llamacpp, openai_compat.")
 
 
-def create_fast_path() -> BaseFastPath:
+def create_fast_path(enable_media_tools: bool = False) -> BaseFastPath:
+    if enable_media_tools:
+        media_tool = MediaControlTool()
+        return LocalFastPath(
+            media_handler=lambda action, value: media_tool.execute(action=action, value=value)
+        )
     return LocalFastPath()
 
 
@@ -286,10 +291,8 @@ def create_agent(
     if system_prompt is not None:
         resolved_system_prompt = system_prompt
     else:
-        memory_ctx = resolved_profile.format_context() if resolved_profile else None
         resolved_system_prompt = build_system_prompt(
             detect_host().format_context(),
-            memory_context=memory_ctx,
             current_date=date.today().isoformat(),
         )
 
@@ -299,7 +302,7 @@ def create_agent(
 
     resolved_fast_path = fast_path
     if resolved_fast_path is None and enable_fast_path:
-        resolved_fast_path = create_fast_path()
+        resolved_fast_path = create_fast_path(enable_media_tools=enable_media_tools)
 
     return VaquitaAgent(
         provider=resolved_provider,
@@ -310,4 +313,5 @@ def create_agent(
         on_intent=on_intent,
         fast_path=resolved_fast_path,
         episodic_memory=resolved_episodic,
+        profile_store=resolved_profile,
     )

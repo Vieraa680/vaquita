@@ -56,6 +56,36 @@ _IP_PATTERNS = re.compile(
 _TEMP_PATTERNS = re.compile(
     r"^(?:(?:dime|decime|mostrame|muestrame|dame|ver|cual es|que)\s+)?(?:(?:la )?temperatura(?: de(?:l)? cpu| del sistema)?|temp(?:eratura)? cpu|cuanto calienta)$"
 )
+_MEDIA_PAUSE_RE = re.compile(
+    r"^(?:pausa|pausar)(?:\s+(?:la\s+)?(?:musica|cancion|reproduccion|audio|video))?$"
+)
+_MEDIA_PLAY_RE = re.compile(
+    r"^(?:reproduce|reproduci|reproducir|pon\s+play|dar\s+play)(?:\s+(?:la\s+)?(?:musica|cancion|reproduccion))?$"
+)
+_MEDIA_PLAY_PAUSE_RE = re.compile(
+    r"^(?:play\s+pause|alterna(?:r)?\s+(?:la\s+)?reproduccion)$"
+)
+_MEDIA_NEXT_RE = re.compile(
+    r"^(?:siguiente(?:\s+(?:cancion|tema|pista))?|pasa(?:r)?\s+(?:a\s+la\s+)?siguiente(?:\s+(?:cancion|tema))?|cambia(?:r)?\s+de\s+(?:cancion|tema))$"
+)
+_MEDIA_PREV_RE = re.compile(
+    r"^(?:(?:cancion|tema|pista)\s+anterior|anterior\s+(?:cancion|tema)|volve(?:r)?\s+al\s+tema\s+anterior)$"
+)
+_MEDIA_MUTE_RE = re.compile(
+    r"^(?:silencia|silenciar|mute|mutea|mutear|quita\s+el\s+mute|desilencia)(?:\s+(?:el\s+)?(?:audio|sonido|volumen|todo))?$"
+)
+_MEDIA_STATUS_RE = re.compile(
+    r"^(?:que\s+(?:cancion|tema|musica)\s+(?:esta\s+sonando|suena)|estado\s+(?:de\s+la\s+)?(?:musica|reproduccion))$"
+)
+_MEDIA_VOL_UP_RE = re.compile(
+    r"^(?:subi|sube|subir|aumenta|aumentar)\s+(?:el\s+)?volumen(?:\s+(?:en\s+)?(\d{1,2}))?$"
+)
+_MEDIA_VOL_DOWN_RE = re.compile(
+    r"^(?:baja|bajar|disminui|reduci)\s+(?:el\s+)?volumen(?:\s+(?:en\s+)?(\d{1,2}))?$"
+)
+_MEDIA_VOL_SET_RE = re.compile(
+    r"^(?:(?:pon|pone|poner|fija|fijar|deja|dejar)\s+(?:el\s+)?)?volumen\s+(?:al|en|a)\s+(\d{1,3})(?:\s*(?:%|por\s*ciento))?$"
+)
 _CALC_PREFIX = re.compile(
     r"^(?:cuanto es|calcula|calcular|resuelve|resultado de)\s+",
     re.IGNORECASE,
@@ -299,8 +329,54 @@ def _try_calculate(user_input: str) -> str | None:
     return f"Resultado: {value:.6g}."
 
 
+MediaHandler = Callable[[str, int | None], str]
+
+
+def _parse_media_command(normalized: str) -> tuple[str, int | None] | None:
+    if _MEDIA_PAUSE_RE.match(normalized):
+        return ("pause", None)
+    if _MEDIA_PLAY_RE.match(normalized):
+        return ("play", None)
+    if _MEDIA_PLAY_PAUSE_RE.match(normalized):
+        return ("play_pause", None)
+    if _MEDIA_NEXT_RE.match(normalized):
+        return ("next", None)
+    if _MEDIA_PREV_RE.match(normalized):
+        return ("previous", None)
+    if _MEDIA_MUTE_RE.match(normalized):
+        return ("mute_toggle", None)
+    if _MEDIA_STATUS_RE.match(normalized):
+        return ("status", None)
+
+    up_match = _MEDIA_VOL_UP_RE.match(normalized)
+    if up_match:
+        return ("volume_up", int(up_match.group(1)) if up_match.group(1) else None)
+
+    down_match = _MEDIA_VOL_DOWN_RE.match(normalized)
+    if down_match:
+        return ("volume_down", int(down_match.group(1)) if down_match.group(1) else None)
+
+    set_match = _MEDIA_VOL_SET_RE.match(normalized)
+    if set_match:
+        return ("volume_set", int(set_match.group(1)))
+
+    return None
+
+
 class LocalFastPath(BaseFastPath):
     """Deterministic sub-millisecond handler for routed intents, exact patterns, and AST math."""
+
+    def __init__(self, media_handler: MediaHandler | None = None) -> None:
+        self._media_handler = media_handler
+
+    def _try_media(self, normalized: str) -> str | None:
+        if self._media_handler is None:
+            return None
+        parsed = _parse_media_command(normalized)
+        if parsed is None:
+            return None
+        action, value = parsed
+        return self._media_handler(action, value)
 
     def _try_handle_route(
         self,
@@ -331,6 +407,8 @@ class LocalFastPath(BaseFastPath):
             return f"Hoy es {datetime.now().strftime('%Y-%m-%d')}."
         if route.intent == "sys_uptime":
             return _read_uptime_summary()
+        if route.intent == "sys_media":
+            return self._try_media(normalized)
         return None
 
     def _match_patterns(self, normalized: str) -> str | None:
@@ -361,7 +439,7 @@ class LocalFastPath(BaseFastPath):
         if _TEMP_PATTERNS.match(normalized):
             return _read_cpu_temp()
 
-        return None
+        return self._try_media(normalized)
 
     def try_handle(
         self,

@@ -117,3 +117,27 @@ def test_fast_path_handles_clause_math_and_rejects_theoretical() -> None:
 
     assert fast_path.try_handle("que es la memoria ram?") is None
     assert fast_path.try_handle("como liberar ram en linux?") is None
+
+
+def test_fast_path_dispatches_media_commands_when_handler_configured() -> None:
+    calls: list[tuple[str, int | None]] = []
+
+    def fake_media(action: str, value: int | None) -> str:
+        calls.append((action, value))
+        return f"Media ok: {action} ({value})"
+
+    fast_path = LocalFastPath(media_handler=fake_media)
+    assert fast_path.try_handle("pausa la musica") == "Media ok: pause (None)"
+    assert fast_path.try_handle("subi el volumen 10") == "Media ok: volume_up (10)"
+    assert fast_path.try_handle("pon el volumen al 65%") == "Media ok: volume_set (65)"
+    assert fast_path.try_handle("silencia el audio") == "Media ok: mute_toggle (None)"
+    assert calls == [
+        ("pause", None),
+        ("volume_up", 10),
+        ("volume_set", 65),
+        ("mute_toggle", None),
+    ]
+
+    media_route = IntentRoute(intent="sys_media", confidence=0.91, is_confident=True)
+    assert fast_path.try_handle("siguiente cancion", route=media_route) == "Media ok: next (None)"
+    assert fast_path.try_handle("que es playerctl?", route=media_route) is None

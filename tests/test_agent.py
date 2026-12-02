@@ -464,3 +464,62 @@ def test_agent_recovers_when_tool_raises_type_or_value_error() -> None:
     assert "Error executing tool 'strict_tool':" in (tool_msgs[0].content or "")
 
 
+def test_agent_tool_selector_prunes_agenda_media_files_and_spanish_cues() -> None:
+    mock_provider = MagicMock()
+    mock_provider.generate.return_value = LLMResponse(text="Ok")
+    mock_router = MagicMock()
+    tools = [
+        NamedDummyTool("bash"),
+        NamedDummyTool("set_reminder"),
+        NamedDummyTool("list_reminders"),
+        NamedDummyTool("media_control"),
+        NamedDummyTool("read_file"),
+        NamedDummyTool("search_files"),
+        NamedDummyTool("remember_fact"),
+    ]
+    agent = VaquitaAgent(provider=mock_provider, tools=tools, router=mock_router)
+
+    mock_router.route.return_value = IntentRoute(intent="agenda", confidence=0.9, is_confident=True)
+    agent.run("recordame comprar cafe")
+    assert [t.name for t in mock_provider.generate.call_args.kwargs["tools"]] == [
+        "set_reminder",
+        "list_reminders",
+    ]
+
+    mock_router.route.return_value = IntentRoute(intent="sys_media", confidence=0.9, is_confident=True)
+    agent.run("que cancion esta sonando")
+    assert [t.name for t in mock_provider.generate.call_args.kwargs["tools"]] == ["media_control"]
+
+    mock_router.route.return_value = IntentRoute(intent="sys_files", confidence=0.9, is_confident=True)
+    agent.run("lee readme")
+    assert [t.name for t in mock_provider.generate.call_args.kwargs["tools"]] == [
+        "bash",
+        "read_file",
+        "search_files",
+    ]
+
+    # Even if router misclassifies Spanish media request as charla, Spanish domain cue keeps tools
+    mock_router.route.return_value = IntentRoute(intent="charla", confidence=0.85, is_confident=True)
+    agent.run("subi el volumen porfa")
+    assert mock_provider.generate.call_args.kwargs["tools"] is not None
+
+
+def test_agent_refreshes_profile_context_dynamically_between_turns() -> None:
+    from vaquita.memory import UserProfileStore
+
+    profile = UserProfileStore(path=None)
+    mock_provider = MagicMock()
+    mock_provider.generate.return_value = LLMResponse(text="Ok")
+
+    agent = VaquitaAgent(provider=mock_provider, profile_store=profile)
+    agent.run("primer turno")
+    first_messages = mock_provider.generate.call_args_list[0].args[0]
+    assert all("editor: helix" not in (m.content or "") for m in first_messages)
+
+    profile.set_fact("editor", "helix", section="preferences")
+    agent.run("segundo turno")
+    second_messages = mock_provider.generate.call_args_list[1].args[0]
+    assert any("editor: helix" in (m.content or "") for m in second_messages)
+    assert all("editor: helix" not in (m.content or "") for m in agent.history)
+
+

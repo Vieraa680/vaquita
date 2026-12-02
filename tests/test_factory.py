@@ -164,3 +164,17 @@ def test_create_agent_with_media_tools_enabled() -> None:
     agent = create_agent(provider=MagicMock(), enable_media_tools=True)
     tool_names = [t.name for t in agent.tool_definitions]
     assert "media_control" in tool_names
+
+
+def test_create_agent_fast_path_uses_media_tool_when_enabled() -> None:
+    mock_provider = MagicMock()
+    agent = create_agent(
+        provider=mock_provider,
+        enable_fast_path=True,
+        enable_media_tools=True,
+    )
+    with patch("vaquita.tools.media.MediaControlTool.execute", return_value="Media paused") as mock_media:
+        reply = agent.run("pausa la musica")
+    assert reply == "Media paused"
+    mock_media.assert_called_once_with(action="pause", value=None)
+    mock_provider.generate.assert_not_called()

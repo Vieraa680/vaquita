@@ -15,6 +15,9 @@ HOLD_OUT_CASES: list[tuple[str, str]] = [
     ("listame los procesos del sistema", "terminal"),
     ("apaga la luz de la pieza", "domotica"),
     ("agrega un recordatorio para manana", "agenda"),
+    ("pausa la musica por favor", "sys_media"),
+    ("subi el volumen", "sys_media"),
+    ("lee el archivo de configuracion", "sys_files"),
     ("hola vaquita todo bien", "charla"),
 ]
 

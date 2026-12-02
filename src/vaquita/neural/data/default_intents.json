@@ -83,6 +83,22 @@
   {"text": "programa una cita con el doctor", "intent": "agenda"},
   {"text": "crea un recordatorio para comprar cafe", "intent": "agenda"},
 
+  {"text": "pausa la musica", "intent": "sys_media"},
+  {"text": "reproduce la cancion", "intent": "sys_media"},
+  {"text": "pasa a la siguiente cancion", "intent": "sys_media"},
+  {"text": "volve al tema anterior", "intent": "sys_media"},
+  {"text": "subi el volumen", "intent": "sys_media"},
+  {"text": "baja el volumen del audio", "intent": "sys_media"},
+  {"text": "silencia el sonido", "intent": "sys_media"},
+  {"text": "pon el volumen al cincuenta por ciento", "intent": "sys_media"},
+
+  {"text": "lee el archivo readme", "intent": "sys_files"},
+  {"text": "mostrame el contenido de este archivo", "intent": "sys_files"},
+  {"text": "lee las primeras lineas del archivo", "intent": "sys_files"},
+  {"text": "busca este texto en los archivos", "intent": "sys_files"},
+  {"text": "busca donde aparece esta funcion en el proyecto", "intent": "sys_files"},
+  {"text": "abri y lee el archivo de configuracion", "intent": "sys_files"},
+
   {"text": "hola vaquita como estas", "intent": "charla"},
   {"text": "buenos dias que tal todo", "intent": "charla"},
   {"text": "gracias por tu ayuda", "intent": "charla"},
