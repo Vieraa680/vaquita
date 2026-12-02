@@ -1,6 +1,8 @@
 import base64
-from collections.abc import Callable, Sequence
-from contextlib import nullcontext
+from collections import OrderedDict
+from collections.abc import Callable, Iterator, Sequence
+from contextlib import contextmanager, nullcontext
+from dataclasses import dataclass
 from http import HTTPStatus
 import http.server
 import importlib.metadata
@@ -10,6 +12,7 @@ import re
 import threading
 from typing import Any
 import urllib.parse
+import uuid
 
 from vaquita.core.agent import VaquitaAgent
 from vaquita.core.notifications import BaseNotifier
@@ -64,8 +67,71 @@ class ServerError(Exception):
     """Raised when the local server fails to bind or initialize."""
 
 
+@dataclass
+class _PendingConfirmation:
+    command: str
+    event: threading.Event
+    approved: bool = False
+
+
+class ConfirmationBroker:
+    """Thread-safe broker bridging tool confirmation requests with SSE/HTTP clients."""
+
+    def __init__(self, timeout_seconds: float = 30.0) -> None:
+        self.timeout_seconds = max(0.1, timeout_seconds)
+        self._lock = threading.Lock()
+        self._pending: dict[str, _PendingConfirmation] = {}
+        self._local = threading.local()
+
+    @contextmanager
+    def bind_emitter(
+        self,
+        emitter: Callable[[str, str, float], None],
+    ) -> Iterator[None]:
+        previous = getattr(self._local, "emitter", None)
+        self._local.emitter = emitter
+        try:
+            yield
+        finally:
+            self._local.emitter = previous
+
+    def request_confirmation(self, command: str) -> bool:
+        emitter: Callable[[str, str, float], None] | None = getattr(self._local, "emitter", None)
+        if emitter is None:
+            return False
+
+        token = uuid.uuid4().hex[:12]
+        pending = _PendingConfirmation(command=command, event=threading.Event())
+        with self._lock:
+            self._pending[token] = pending
+
+        try:
+            emitter(token, command, self.timeout_seconds)
+            pending.event.wait(timeout=self.timeout_seconds)
+            return pending.approved
+        finally:
+            with self._lock:
+                self._pending.pop(token, None)
+
+    def resolve(self, token: str, approved: bool) -> bool:
+        with self._lock:
+            pending = self._pending.get(token)
+            if pending is None:
+                return False
+            pending.approved = approved
+            pending.event.set()
+            return True
+
+
+def _normalize_session_id(raw: Any) -> str:
+    if raw is None:
+        return "default"
+    cleaned = str(raw).strip()[:64]
+    return cleaned or "default"
+
+
 class VaquitaHTTPServer(http.server.ThreadingHTTPServer):
-    """Custom HTTP server holding references to the agent and profile store."""
+    """Custom HTTP server holding references to session agents and stores."""
 
     allow_reuse_address = True
 
@@ -80,17 +146,41 @@ class VaquitaHTTPServer(http.server.ThreadingHTTPServer):
         provider_name: str | None = None,
         allowed_origins: Sequence[str] | None = None,
         reminder_store: BaseReminderStore | None = None,
+        confirmation_broker: ConfirmationBroker | None = None,
+        max_sessions: int = 16,
     ) -> None:
         super().__init__(server_address, request_handler_class)
         self.agent_factory = agent_factory
         self.agent = agent_factory()
         self.agent_lock = threading.Lock()
+        self._sessions_lock = threading.Lock()
+        self._max_sessions = max(1, max_sessions)
+        self._sessions: OrderedDict[str, tuple[VaquitaAgent, threading.Lock]] = OrderedDict(
+            {"default": (self.agent, self.agent_lock)}
+        )
         self.profile_store = profile_store
         self.transcriber = transcriber or create_transcriber()
         self.recorder = recorder or create_audio_recorder()
         self.provider_name = provider_name
         self.allowed_origins = _parse_allowed_origins(allowed_origins)
         self.reminder_store = reminder_store
+        self.confirmation_broker = confirmation_broker or ConfirmationBroker()
+
+    def get_session(self, session_id: str) -> tuple[VaquitaAgent, threading.Lock]:
+        key = _normalize_session_id(session_id)
+        with self._sessions_lock:
+            if key in self._sessions:
+                self._sessions.move_to_end(key)
+                return self._sessions[key]
+
+            entry = (self.agent_factory(), threading.Lock())
+            self._sessions[key] = entry
+            while len(self._sessions) > self._max_sessions:
+                evict_key = next((k for k in self._sessions if k != "default"), None)
+                if evict_key is None:
+                    break
+                self._sessions.pop(evict_key, None)
+            return entry
 
 
 class VaquitaRequestHandler(http.server.BaseHTTPRequestHandler):
@@ -259,7 +349,14 @@ class VaquitaRequestHandler(http.server.BaseHTTPRequestHandler):
         if not self._validate_origin():
             return
 
-        if self.path not in ("/api/chat", "/api/chat/stream", "/api/voice", "/api/reset", "/api/teach"):
+        if self.path not in (
+            "/api/chat",
+            "/api/chat/stream",
+            "/api/voice",
+            "/api/reset",
+            "/api/teach",
+            "/api/confirm",
+        ):
             self._send_json(
                 {"error": f"Endpoint '{self.path}' not found."},
                 status=HTTPStatus.NOT_FOUND,
@@ -272,7 +369,11 @@ class VaquitaRequestHandler(http.server.BaseHTTPRequestHandler):
             return
 
         if self.path == "/api/reset":
-            self._handle_reset()
+            self._handle_reset(body)
+            return
+
+        if self.path == "/api/confirm":
+            self._handle_confirm(body)
             return
 
         if self.path == "/api/teach":
@@ -294,10 +395,29 @@ class VaquitaRequestHandler(http.server.BaseHTTPRequestHandler):
         self.wfile.write(chunk)
         self.wfile.flush()
 
-    def _handle_reset(self) -> None:
-        with self.server.agent_lock:
-            self.server.agent.reset()
-        self._send_json({"status": "ok"})
+    def _handle_reset(self, body: dict[str, Any]) -> None:
+        session_id = _normalize_session_id(body.get("session_id"))
+        agent, lock = self.server.get_session(session_id)
+        with lock:
+            agent.reset()
+        self._send_json({"status": "ok", "session_id": session_id})
+
+    def _handle_confirm(self, body: dict[str, Any]) -> None:
+        token = str(body.get("token", "")).strip()
+        if not token:
+            self._send_json(
+                {"error": "'token' field is required."},
+                status=HTTPStatus.BAD_REQUEST,
+            )
+            return
+        approved = bool(body.get("approved", False))
+        if not self.server.confirmation_broker.resolve(token, approved):
+            self._send_json(
+                {"error": f"Confirmation token '{token}' not found or expired."},
+                status=HTTPStatus.NOT_FOUND,
+            )
+            return
+        self._send_json({"status": "ok", "token": token, "approved": approved})
 
     def _handle_teach(self, body: dict[str, Any]) -> None:
         intent = str(body.get("intent", "")).strip()
@@ -330,6 +450,9 @@ class VaquitaRequestHandler(http.server.BaseHTTPRequestHandler):
             )
             return
 
+        session_id = _normalize_session_id(body.get("session_id"))
+        agent, lock = self.server.get_session(session_id)
+
         self.send_response(HTTPStatus.OK)
         self.send_header("Content-Type", "text/event-stream; charset=utf-8")
         self.send_header("Cache-Control", "no-cache")
@@ -345,16 +468,22 @@ class VaquitaRequestHandler(http.server.BaseHTTPRequestHandler):
                 {"name": call.name, "arguments": call.arguments},
             )
 
+        def on_confirm_request(token: str, command: str, timeout_s: float) -> None:
+            self._send_sse_event(
+                "confirm_required",
+                {"token": token, "command": command, "timeout": timeout_s},
+            )
+
         try:
-            with self.server.agent_lock:
+            with lock, self.server.confirmation_broker.bind_emitter(on_confirm_request):
                 listener_ctx = (
-                    self.server.agent.tool_listener(on_tool_call)
-                    if hasattr(self.server.agent, "tool_listener")
+                    agent.tool_listener(on_tool_call)
+                    if hasattr(agent, "tool_listener")
                     else nullcontext()
                 )
                 with listener_ctx:
-                    response_text = self.server.agent.run_stream(prompt, on_token=on_token)
-                route = self.server.agent.last_route
+                    response_text = agent.run_stream(prompt, on_token=on_token)
+                route = agent.last_route
             intent_data = {
                 "label": route.intent if route else "unknown",
                 "confidence": route.confidence if route else 0.0,
@@ -362,7 +491,7 @@ class VaquitaRequestHandler(http.server.BaseHTTPRequestHandler):
             }
             self._send_sse_event(
                 "done",
-                {"response": response_text, "intent": intent_data},
+                {"response": response_text, "intent": intent_data, "session_id": session_id},
             )
         except (BrokenPipeError, ConnectionResetError):
             return
@@ -381,10 +510,13 @@ class VaquitaRequestHandler(http.server.BaseHTTPRequestHandler):
             )
             return
 
+        session_id = _normalize_session_id(body.get("session_id"))
+        agent, lock = self.server.get_session(session_id)
+
         try:
-            with self.server.agent_lock:
-                response_text = self.server.agent.run(prompt)
-                route = self.server.agent.last_route
+            with lock:
+                response_text = agent.run(prompt)
+                route = agent.last_route
             intent_data = {
                 "label": route.intent if route else "unknown",
                 "confidence": route.confidence if route else 0.0,
@@ -394,6 +526,7 @@ class VaquitaRequestHandler(http.server.BaseHTTPRequestHandler):
                 {
                     "response": response_text,
                     "intent": intent_data,
+                    "session_id": session_id,
                 }
             )
         except ProviderError as exc:
@@ -415,6 +548,9 @@ class VaquitaRequestHandler(http.server.BaseHTTPRequestHandler):
             )
             return
 
+        session_id = _normalize_session_id(body.get("session_id"))
+        agent, lock = self.server.get_session(session_id)
+
         try:
             if "audio_base64" in body:
                 audio_bytes = base64.b64decode(str(body["audio_base64"]))
@@ -429,13 +565,14 @@ class VaquitaRequestHandler(http.server.BaseHTTPRequestHandler):
                         "transcribed_prompt": "",
                         "response": "No se detectó comando de voz ni audio inteligible.",
                         "intent": None,
+                        "session_id": session_id,
                     }
                 )
                 return
 
-            with self.server.agent_lock:
-                response_text = self.server.agent.run(transcribed_prompt)
-                route = self.server.agent.last_route
+            with lock:
+                response_text = agent.run(transcribed_prompt)
+                route = agent.last_route
             intent_data = {
                 "label": route.intent if route else "unknown",
                 "confidence": route.confidence if route else 0.0,
@@ -446,6 +583,7 @@ class VaquitaRequestHandler(http.server.BaseHTTPRequestHandler):
                     "transcribed_prompt": transcribed_prompt,
                     "response": response_text,
                     "intent": intent_data,
+                    "session_id": session_id,
                 }
             )
         except VoiceError as exc:
@@ -485,6 +623,8 @@ class VaquitaServer:
         reminder_store: BaseReminderStore | None = None,
         notifier: BaseNotifier | None = None,
         reminder_poll_seconds: float = 15.0,
+        confirmation_broker: ConfirmationBroker | None = None,
+        max_sessions: int = 16,
     ) -> None:
         self.host = host
         self.port = port
@@ -497,6 +637,8 @@ class VaquitaServer:
         self.reminder_store = reminder_store
         self.notifier = notifier
         self.reminder_poll_seconds = reminder_poll_seconds
+        self.confirmation_broker = confirmation_broker or ConfirmationBroker()
+        self.max_sessions = max_sessions
         self._httpd: VaquitaHTTPServer | None = None
         self._thread: threading.Thread | None = None
         self._scheduler: ReminderScheduler | None = None
@@ -515,6 +657,8 @@ class VaquitaServer:
                 provider_name=self.provider_name,
                 allowed_origins=self.allowed_origins,
                 reminder_store=self.reminder_store,
+                confirmation_broker=self.confirmation_broker,
+                max_sessions=self.max_sessions,
             )
             self.port = self._httpd.server_address[1]
             if self.reminder_store is not None:

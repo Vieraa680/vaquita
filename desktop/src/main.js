@@ -10,6 +10,8 @@ const footerMeta = document.getElementById("footerMeta");
 
 const COMPACT_HEIGHT = 68;
 const EXPANDED_HEIGHT = 420;
+const HUD_SESSION_ID = "hud";
+const DAEMON_BASE_URL = "http://127.0.0.1:8765";
 
 let isRecording = false;
 
@@ -35,10 +37,10 @@ async function invokeTauri(command, args = {}) {
   }
 
   if (command === "send_query") {
-    const res = await fetch("http://127.0.0.1:8765/api/chat", {
+    const res = await fetch(`${DAEMON_BASE_URL}/api/chat`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ prompt: args.prompt }),
+      body: JSON.stringify({ prompt: args.prompt, session_id: HUD_SESSION_ID }),
     });
     if (!res.ok) {
       throw new Error(`HTTP ${res.status}: ${await res.text()}`);
@@ -47,10 +49,10 @@ async function invokeTauri(command, args = {}) {
   }
 
   if (command === "record_voice") {
-    const res = await fetch("http://127.0.0.1:8765/api/voice", {
+    const res = await fetch(`${DAEMON_BASE_URL}/api/voice`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ record_seconds: args.seconds || 4.0 }),
+      body: JSON.stringify({ record_seconds: args.seconds || 4.0, session_id: HUD_SESSION_ID }),
     });
     if (!res.ok) {
       throw new Error(`HTTP ${res.status}: ${await res.text()}`);
@@ -144,11 +146,46 @@ function updateFooter(intent) {
   }
 }
 
-async function streamQuery(prompt, onToken, onToolCall) {
-  const res = await fetch("http://127.0.0.1:8765/api/chat/stream", {
+async function sendConfirmation(token, approved) {
+  await fetch(`${DAEMON_BASE_URL}/api/confirm`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ prompt }),
+    body: JSON.stringify({ token, approved }),
+  });
+}
+
+function renderConfirmationPrompt(payload) {
+  const token = payload.token || "";
+  const command = payload.command || "";
+  footerMeta.textContent = "confirmación requerida";
+  responseContent.innerHTML = `
+    <div class="confirm-notice">
+      <div class="confirm-title">¿Autorizar ejecución de comando?</div>
+      <pre><code>${escapeHtml(command)}</code></pre>
+      <div class="confirm-actions">
+        <button class="confirm-btn approve" id="confirmApproveBtn">Aprobar</button>
+        <button class="confirm-btn cancel" id="confirmCancelBtn">Cancelar</button>
+      </div>
+    </div>
+  `;
+
+  const approveBtn = document.getElementById("confirmApproveBtn");
+  const cancelBtn = document.getElementById("confirmCancelBtn");
+  const decide = async (approved) => {
+    if (approveBtn) approveBtn.disabled = true;
+    if (cancelBtn) cancelBtn.disabled = true;
+    footerMeta.textContent = approved ? "ejecutando..." : "cancelado";
+    await sendConfirmation(token, approved).catch(() => {});
+  };
+  if (approveBtn) approveBtn.addEventListener("click", () => decide(true));
+  if (cancelBtn) cancelBtn.addEventListener("click", () => decide(false));
+}
+
+async function streamQuery(prompt, onToken, onToolCall, onConfirmRequired) {
+  const res = await fetch(`${DAEMON_BASE_URL}/api/chat/stream`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ prompt, session_id: HUD_SESSION_ID }),
   });
 
   if (!res.ok || !res.body) {
@@ -181,6 +218,8 @@ async function streamQuery(prompt, onToken, onToolCall) {
         onToken(payload.token);
       } else if (eventType === "tool_call" && onToolCall) {
         onToolCall(payload);
+      } else if (eventType === "confirm_required" && onConfirmRequired) {
+        onConfirmRequired(payload);
       } else if (eventType === "done") {
         finalResult = payload;
       } else if (eventType === "error") {
@@ -219,6 +258,9 @@ async function handleSubmit() {
           if (!accumulated) {
             responseContent.textContent = `Ejecutando ${toolName}...`;
           }
+        },
+        (confirmPayload) => {
+          renderConfirmationPrompt(confirmPayload);
         }
       );
     } catch (_) {
@@ -242,7 +284,11 @@ async function handleSubmit() {
 
 async function handleReset() {
   try {
-    await fetch("http://127.0.0.1:8765/api/reset", { method: "POST" });
+    await fetch(`${DAEMON_BASE_URL}/api/reset`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ session_id: HUD_SESSION_ID }),
+    });
   } catch (_) {
     // Ignore if daemon is unreachable
   }

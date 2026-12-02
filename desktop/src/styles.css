@@ -227,6 +227,53 @@ body {
   line-height: 1.5;
 }
 
+.confirm-notice {
+  background: var(--surface-elevated);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 12px 14px;
+}
+
+.confirm-title {
+  font-size: 13px;
+  font-weight: 500;
+  color: var(--text-primary);
+  margin-bottom: 8px;
+}
+
+.confirm-actions {
+  display: flex;
+  gap: 8px;
+  margin-top: 10px;
+}
+
+.confirm-btn {
+  padding: 6px 12px;
+  border-radius: 6px;
+  border: 1px solid var(--border);
+  font-size: 12.5px;
+  font-family: inherit;
+  cursor: pointer;
+  transition: opacity 0.15s ease, background-color 0.15s ease;
+}
+
+.confirm-btn.approve {
+  background: #f4f4f5;
+  color: #18181b;
+  border-color: #f4f4f5;
+  font-weight: 500;
+}
+
+.confirm-btn.cancel {
+  background: transparent;
+  color: var(--text-secondary);
+}
+
+.confirm-btn:disabled {
+  opacity: 0.45;
+  cursor: default;
+}
+
 /* Footer */
 .results-footer {
   height: 34px;

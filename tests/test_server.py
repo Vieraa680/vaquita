@@ -13,7 +13,7 @@ import pytest
 from vaquita.core.agent import VaquitaAgent
 from vaquita.core.providers import LLMResponse, ToolCall, ToolDefinition
 from vaquita.core.router import IntentRoute
-from vaquita.interface.server import VaquitaServer, get_package_version
+from vaquita.interface.server import ConfirmationBroker, VaquitaServer, get_package_version
 from vaquita.memory import UserProfileStore
 from vaquita.neural.router import NeuralIntentRouter
 from vaquita.tools.base import BaseTool
@@ -370,5 +370,124 @@ def test_server_reminders_endpoint_and_background_scheduler(tmp_path: Path) -> N
         assert status_all == 200
         statuses = {r["id"]: r["status"] for r in body_all["reminders"]}
         assert statuses == {due.id: "done", future.id: "pending"}
+    finally:
+        server.stop()
+
+
+def test_server_isolates_sessions_and_resets_independently() -> None:
+    def make_agent() -> VaquitaAgent:
+        provider = MagicMock()
+        provider.generate.side_effect = lambda msgs, tools=None: LLMResponse(
+            text=f"turns={sum(1 for m in msgs if m.role == 'user')}"
+        )
+        return VaquitaAgent(provider=provider)
+
+    server = VaquitaServer(agent_factory=make_agent, port=0)
+    server.start_background()
+    try:
+        base_url = f"http://127.0.0.1:{server.port}"
+        _, r1 = _request_json(f"{base_url}/api/chat", method="POST", data={"prompt": "a", "session_id": "hud"})
+        _, r2 = _request_json(f"{base_url}/api/chat", method="POST", data={"prompt": "b", "session_id": "hud"})
+        _, r3 = _request_json(f"{base_url}/api/chat", method="POST", data={"prompt": "c", "session_id": "cli"})
+
+        assert r1["response"] == "turns=1"
+        assert r2["response"] == "turns=2"
+        assert r3["response"] == "turns=1"
+
+        status_reset, _ = _request_json(
+            f"{base_url}/api/reset",
+            method="POST",
+            data={"session_id": "hud"},
+        )
+        assert status_reset == 200
+
+        _, r4 = _request_json(f"{base_url}/api/chat", method="POST", data={"prompt": "d", "session_id": "hud"})
+        _, r5 = _request_json(f"{base_url}/api/chat", method="POST", data={"prompt": "e", "session_id": "cli"})
+        assert r4["response"] == "turns=1"
+        assert r5["response"] == "turns=2"
+    finally:
+        server.stop()
+
+
+def test_server_sse_interactive_confirmation_approve_and_reject() -> None:
+    broker = ConfirmationBroker(timeout_seconds=5.0)
+
+    class GuardedTool(BaseTool):
+        @property
+        def definition(self) -> ToolDefinition:
+            return ToolDefinition(
+                name="guarded",
+                description="Mutating test tool",
+                parameters={"type": "object"},
+            )
+
+        def execute(self, **kwargs: Any) -> str:
+            cmd = str(kwargs.get("command", ""))
+            if not broker.request_confirmation(cmd):
+                return f"Cancelled: {cmd}"
+            return f"Executed: {cmd}"
+
+    def make_agent() -> VaquitaAgent:
+        provider = MagicMock()
+        provider.generate.side_effect = [
+            LLMResponse(tool_calls=[ToolCall(name="guarded", arguments={"command": "rm /tmp/a"})]),
+            LLMResponse(text="Done approved"),
+            LLMResponse(tool_calls=[ToolCall(name="guarded", arguments={"command": "rm /tmp/b"})]),
+            LLMResponse(text="Done cancelled"),
+        ]
+        return VaquitaAgent(provider=provider, tools=[GuardedTool()])
+
+    server = VaquitaServer(
+        agent_factory=make_agent,
+        port=0,
+        confirmation_broker=broker,
+    )
+    server.start_background()
+    try:
+        base_url = f"http://127.0.0.1:{server.port}"
+
+        def run_stream_and_decide(prompt: str, approve: bool) -> tuple[list[str], str]:
+            req = urllib.request.Request(
+                f"{base_url}/api/chat/stream",
+                data=json.dumps({"prompt": prompt, "session_id": "hud"}).encode("utf-8"),
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            seen_events: list[str] = []
+            final_text = ""
+            current_event = "message"
+            with urllib.request.urlopen(req, timeout=5.0) as resp:
+                for raw_line in resp:
+                    line = raw_line.decode("utf-8").rstrip("\r\n")
+                    if line.startswith("event:"):
+                        current_event = line[6:].strip()
+                        seen_events.append(current_event)
+                    elif line.startswith("data:"):
+                        payload = json.loads(line[5:].strip())
+                        if current_event == "confirm_required":
+                            status, _ = _request_json(
+                                f"{base_url}/api/confirm",
+                                method="POST",
+                                data={"token": payload["token"], "approved": approve},
+                            )
+                            assert status == 200
+                        elif current_event == "done":
+                            final_text = str(payload["response"])
+            return seen_events, final_text
+
+        events_ok, text_ok = run_stream_and_decide("borra a", approve=True)
+        assert "confirm_required" in events_ok
+        assert text_ok == "Done approved"
+
+        events_no, text_no = run_stream_and_decide("borra b", approve=False)
+        assert "confirm_required" in events_no
+        assert text_no == "Done cancelled"
+
+        status_missing, _ = _request_json(
+            f"{base_url}/api/confirm",
+            method="POST",
+            data={"token": "expired_token", "approved": True},
+        )
+        assert status_missing == 404
     finally:
         server.stop()

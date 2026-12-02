@@ -94,18 +94,29 @@ def build_agent(
     enable_desktop_tools: bool = True,
     confirm_fn: Callable[[str], bool] | None = None,
     reminder_store: object | None = None,
+    router: object | None = None,
+    profile_store: object | None = None,
+    episodic_memory: object | None = None,
 ) -> VaquitaAgent:
+    from vaquita.core.router import BaseIntentRouter
     from vaquita.factory import create_agent
+    from vaquita.memory.base import BaseMemory, BaseProfileStore
     from vaquita.tools.reminders import BaseReminderStore
 
     resolved_confirm = None if auto_approve else (confirm_fn or _confirm_command)
     resolved_reminders = reminder_store if isinstance(reminder_store, BaseReminderStore) else None
+    resolved_router = router if isinstance(router, BaseIntentRouter) else None
+    resolved_profile = profile_store if isinstance(profile_store, BaseProfileStore) else None
+    resolved_episodic = episodic_memory if isinstance(episodic_memory, BaseMemory) else None
     return create_agent(
         provider_name=provider_name,
         confirm_fn=resolved_confirm,
         on_tool_execute=_log_tool_call,
+        router=resolved_router,
         enable_router=enable_router,
         on_intent=_log_intent,
+        profile_store=resolved_profile,
+        episodic_memory=resolved_episodic,
         enable_memory=enable_memory,
         enable_fast_path=enable_fast_path,
         reminder_store=resolved_reminders,
@@ -139,12 +150,27 @@ def _maybe_speak(text: str, synthesizer: BaseSpeechSynthesizer | None) -> None:
         print(f"[tts] Error: {exc}", file=sys.stderr)
 
 
+def _post_daemon_confirm(base_url: str, token: str, approved: bool) -> None:
+    confirm_req = urllib.request.Request(
+        f"{base_url}/api/confirm",
+        data=json.dumps({"token": token, "approved": approved}).encode("utf-8"),
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(confirm_req, timeout=5.0):
+            return
+    except (urllib.error.URLError, OSError):
+        return
+
+
 def _try_daemon_stream(
     host: str,
     port: int,
     prompt: str,
     requested_provider: str | None = None,
     synthesizer: BaseSpeechSynthesizer | None = None,
+    auto_approve: bool = False,
 ) -> int | None:
     base_url = f"http://{host}:{port}"
     try:
@@ -168,7 +194,7 @@ def _try_daemon_stream(
 
     req = urllib.request.Request(
         f"{base_url}/api/chat/stream",
-        data=json.dumps({"prompt": prompt}).encode("utf-8"),
+        data=json.dumps({"prompt": prompt, "session_id": "cli"}).encode("utf-8"),
         headers={"Content-Type": "application/json"},
         method="POST",
     )
@@ -195,6 +221,12 @@ def _try_daemon_stream(
                     cmd = args_obj.get("command", "") if isinstance(args_obj, dict) else ""
                     detail = cmd if cmd else args_obj
                     print(f"[{tool_name}] {detail}")
+                elif current_event == "confirm_required":
+                    confirm_token = str(payload.get("token", ""))
+                    command = str(payload.get("command", ""))
+                    approved = True if auto_approve else _confirm_command(command)
+                    if confirm_token:
+                        _post_daemon_confirm(base_url, confirm_token, approved)
                 elif current_event == "done":
                     final_text = str(payload.get("response", ""))
                     if streamed:
@@ -326,11 +358,19 @@ def _init_wake_listener(args: argparse.Namespace) -> BaseWakeWordListener | None
 
 
 def _run_serve(args: argparse.Namespace) -> int:
-    from vaquita.factory import create_profile_store, create_reminder_store
-    from vaquita.interface.server import ServerError, VaquitaServer
+    from vaquita.factory import (
+        create_episodic_memory,
+        create_profile_store,
+        create_reminder_store,
+        create_router,
+    )
+    from vaquita.interface.server import ConfirmationBroker, ServerError, VaquitaServer
 
     profile_store = create_profile_store() if args.memory else None
+    episodic_memory = create_episodic_memory() if args.memory else None
+    shared_router = create_router() if args.router else None
     reminder_store = create_reminder_store()
+    confirmation_broker = ConfirmationBroker()
     active_provider = args.provider or os.getenv("VAQUITA_PROVIDER") or "groq"
     server = VaquitaServer(
         agent_factory=lambda: build_agent(
@@ -338,14 +378,18 @@ def _run_serve(args: argparse.Namespace) -> int:
             auto_approve=args.yes,
             enable_router=args.router,
             enable_memory=args.memory,
-            confirm_fn=_reject_mutating_in_daemon,
+            confirm_fn=confirmation_broker.request_confirmation,
             reminder_store=reminder_store,
+            router=shared_router,
+            profile_store=profile_store,
+            episodic_memory=episodic_memory,
         ),
         profile_store=profile_store,
         host=args.host,
         port=args.port,
         provider_name=active_provider,
         reminder_store=reminder_store,
+        confirmation_broker=confirmation_broker,
     )
 
     try:
@@ -574,6 +618,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             prompt=prompt_text,
             requested_provider=args.provider,
             synthesizer=synthesizer,
+            auto_approve=args.yes,
         )
         if daemon_exit is not None:
             return daemon_exit

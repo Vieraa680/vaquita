@@ -360,3 +360,49 @@ def test_main_speak_flag_invokes_synthesizer(capsys: pytest.CaptureFixture[str])
         assert code == 0
         mock_synth.speak.assert_called_once_with("Respuesta hablada")
         assert "Respuesta hablada" in capsys.readouterr().out
+
+
+def test_main_daemon_stream_handles_confirm_required(capsys: pytest.CaptureFixture[str]) -> None:
+    from vaquita.core.agent import VaquitaAgent
+    from vaquita.core.providers import LLMResponse, ToolCall, ToolDefinition
+    from vaquita.interface.server import ConfirmationBroker, VaquitaServer
+    from vaquita.tools.base import BaseTool
+
+    broker = ConfirmationBroker(timeout_seconds=5.0)
+    executed_cmds: list[str] = []
+
+    class GuardedTool(BaseTool):
+        @property
+        def definition(self) -> ToolDefinition:
+            return ToolDefinition(name="bash", description="bash", parameters={"type": "object"})
+
+        def execute(self, **kwargs: object) -> str:
+            cmd = str(kwargs.get("command", ""))
+            if not broker.request_confirmation(cmd):
+                return "cancelled"
+            executed_cmds.append(cmd)
+            return "deleted"
+
+    def make_agent() -> VaquitaAgent:
+        provider = MagicMock()
+        provider.generate.side_effect = [
+            LLMResponse(tool_calls=[ToolCall(name="bash", arguments={"command": "rm /tmp/x"})]),
+            LLMResponse(text="Hecho"),
+        ]
+        return VaquitaAgent(provider=provider, tools=[GuardedTool()])
+
+    server = VaquitaServer(
+        agent_factory=make_agent,
+        port=0,
+        confirmation_broker=broker,
+    )
+    server.start_background()
+    try:
+        with patch("vaquita.interface.cli._confirm_command", return_value=True) as mock_confirm:
+            code = main(["--port", str(server.port), "borra x"])
+        assert code == 0
+        mock_confirm.assert_called_once_with("rm /tmp/x")
+        assert executed_cmds == ["rm /tmp/x"]
+        assert "Hecho" in capsys.readouterr().out
+    finally:
+        server.stop()
