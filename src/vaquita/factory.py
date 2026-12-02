@@ -2,12 +2,14 @@ from collections.abc import Callable
 from datetime import date
 import os
 from pathlib import Path
+import sys
 
 from vaquita.core.agent import VaquitaAgent, build_system_prompt
 from vaquita.core.fast_path import BaseFastPath
 from vaquita.core.notifications import BaseNotifier
 from vaquita.core.providers import (
     BaseLLMProvider,
+    FallbackProvider,
     ProviderAuthError,
     ToolCall,
 )
@@ -198,9 +200,7 @@ def create_wake_word_listener(
     raise ValueError(f"Unknown wake word backend '{selected}'. Supported: auto, vosk, transcriber.")
 
 
-def create_provider(provider_name: str | None = None) -> BaseLLMProvider:
-    selected = (provider_name or os.getenv("VAQUITA_PROVIDER") or "groq").lower()
-
+def _build_single_provider(selected: str) -> BaseLLMProvider:
     if selected == "groq":
         api_key = os.getenv("GROQ_API_KEY") or os.getenv("OPENAI_API_KEY")
         if not api_key:
@@ -251,6 +251,28 @@ def create_provider(provider_name: str | None = None) -> BaseLLMProvider:
         )
 
     raise ValueError(f"Unknown provider '{selected}'. Supported: groq, nvidia, llamacpp, openai_compat.")
+
+
+def create_provider(
+    provider_name: str | None = None,
+    fallback_provider_name: str | None = None,
+) -> BaseLLMProvider:
+    selected = (provider_name or os.getenv("VAQUITA_PROVIDER") or "groq").lower()
+    raw_fallback = fallback_provider_name if fallback_provider_name is not None else os.getenv("VAQUITA_FALLBACK_PROVIDER")
+    fallback_selected = raw_fallback.strip().lower() if raw_fallback and raw_fallback.strip() else None
+
+    primary = _build_single_provider(selected)
+    if fallback_selected and fallback_selected != selected:
+        fallback = _build_single_provider(fallback_selected)
+        return FallbackProvider(
+            primary=primary,
+            fallback=fallback,
+            on_fallback=lambda exc: print(
+                f"[provider] Primary '{selected}' failed ({exc}); falling back to '{fallback_selected}'.",
+                file=sys.stderr,
+            ),
+        )
+    return primary
 
 
 def create_fast_path(enable_media_tools: bool = False) -> BaseFastPath:

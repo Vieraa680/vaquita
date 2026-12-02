@@ -5,9 +5,12 @@ import requests
 
 from vaquita.core.providers import (
     BaseLLMProvider,
+    FallbackProvider,
+    LLMResponse,
     Message,
     ProviderAuthError,
     ProviderError,
+    StreamingLLMProvider,
     ToolCall,
     ToolDefinition,
 )
@@ -216,3 +219,112 @@ def test_provider_optional_sampling_parameters_in_payload() -> None:
     assert tuned_payload["top_p"] == 0.9
     assert tuned_payload["min_p"] == 0.05
     assert tuned_payload["repeat_penalty"] == 1.1
+
+
+def test_provider_retries_on_429_and_503_with_backoff() -> None:
+    sleeps: list[float] = []
+    provider = OpenAICompatibleProvider(
+        api_key="test_key",
+        max_retries=2,
+        retry_backoff_seconds=0.1,
+        sleep_fn=sleeps.append,
+    )
+
+    resp_429 = MagicMock(status_code=429, text="rate limited", headers={"Retry-After": "0.5"})
+    resp_503 = MagicMock(status_code=503, text="service unavailable", headers={})
+    resp_ok = MagicMock(status_code=200)
+    resp_ok.json.return_value = {
+        "choices": [{"message": {"role": "assistant", "content": "Recovered"}}]
+    }
+
+    with patch("requests.post", side_effect=[resp_429, resp_503, resp_ok]) as mock_post:
+        result = provider.generate([Message(role="user", content="hola")])
+
+    assert result.text == "Recovered"
+    assert mock_post.call_count == 3
+    assert sleeps == [0.5, 0.2]
+
+
+def test_provider_stream_retries_before_first_token() -> None:
+    sleeps: list[float] = []
+    provider = OpenAICompatibleProvider(
+        api_key="test_key",
+        max_retries=1,
+        retry_backoff_seconds=0.1,
+        sleep_fn=sleeps.append,
+    )
+
+    resp_503 = MagicMock(status_code=503, text="busy", headers={})
+    resp_ok = MagicMock(status_code=200)
+    resp_ok.iter_lines.return_value = [
+        b'data: {"choices":[{"delta":{"content":"Listo"}}]}',
+        b"data: [DONE]",
+    ]
+
+    tokens: list[str] = []
+    with patch("requests.post", side_effect=[resp_503, resp_ok]):
+        result = provider.generate_stream(
+            [Message(role="user", content="hola")],
+            on_token=tokens.append,
+        )
+
+    assert result.text == "Listo"
+    assert tokens == ["Listo"]
+    assert sleeps == [0.1]
+
+
+def test_fallback_provider_switches_on_error_and_respects_stream_start() -> None:
+    primary = MagicMock(spec=StreamingLLMProvider)
+    primary.generate = MagicMock(side_effect=ProviderError("rate limit"))
+    primary.generate_stream.side_effect = ProviderError("offline")
+
+    fallback = MagicMock(spec=StreamingLLMProvider)
+    fallback.generate = MagicMock(return_value=LLMResponse(text="From fallback"))
+
+    def fake_fallback_stream(
+        messages: list[Message],
+        tools: list[ToolDefinition] | None = None,
+        on_token: object = None,
+    ) -> LLMResponse:
+        if callable(on_token):
+            on_token("Local ")
+            on_token("reply")
+        return LLMResponse(text="Local reply")
+
+    fallback.generate_stream.side_effect = fake_fallback_stream
+
+    errors_seen: list[str] = []
+    composite = FallbackProvider(
+        primary=primary,
+        fallback=fallback,
+        on_fallback=lambda exc: errors_seen.append(str(exc)),
+    )
+    assert isinstance(composite, BaseLLMProvider)
+    assert isinstance(composite, StreamingLLMProvider)
+
+    assert composite.generate([Message(role="user", content="hi")]).text == "From fallback"
+
+    tokens: list[str] = []
+    stream_resp = composite.generate_stream(
+        [Message(role="user", content="hi")],
+        on_token=tokens.append,
+    )
+    assert stream_resp.text == "Local reply"
+    assert tokens == ["Local ", "reply"]
+    assert errors_seen == ["rate limit", "offline"]
+
+    # Do not fall back if partial tokens were already emitted
+    def fail_mid_stream(
+        messages: list[Message],
+        tools: list[ToolDefinition] | None = None,
+        on_token: object = None,
+    ) -> LLMResponse:
+        if callable(on_token):
+            on_token("partial ")
+        raise ProviderError("stream interrupted")
+
+    primary.generate_stream.side_effect = fail_mid_stream
+    fallback.generate_stream.reset_mock()
+    with pytest.raises(ProviderError, match="stream interrupted"):
+        composite.generate_stream([Message(role="user", content="hi")], on_token=tokens.append)
+    fallback.generate_stream.assert_not_called()

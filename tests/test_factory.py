@@ -184,3 +184,18 @@ def test_create_agent_with_desktop_tools_enabled() -> None:
     agent = create_agent(provider=MagicMock(), enable_desktop_tools=True)
     tool_names = [t.name for t in agent.tool_definitions]
     assert {"clipboard", "open_target", "brightness_control"}.issubset(tool_names)
+
+
+def test_create_provider_with_fallback_env() -> None:
+    from vaquita.core.providers import FallbackProvider
+
+    with patch.dict(
+        "os.environ",
+        {"GROQ_API_KEY": "dummy_groq_key", "VAQUITA_FALLBACK_PROVIDER": "llamacpp"},
+        clear=True,
+    ):
+        provider = create_provider("groq")
+        assert isinstance(provider, FallbackProvider)
+        assert isinstance(provider.primary, OpenAICompatibleProvider)
+        assert isinstance(provider.fallback, OpenAICompatibleProvider)
+        assert provider.fallback.model == "local-model"

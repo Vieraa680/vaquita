@@ -1,6 +1,7 @@
 from collections.abc import Callable
 import json
 import os
+import time
 from typing import Any
 
 import requests
@@ -14,6 +15,9 @@ from vaquita.core.providers import (
     ToolCall,
     ToolDefinition,
 )
+
+_RETRYABLE_STATUS_CODES = frozenset({429, 502, 503, 504})
+_MAX_RETRY_AFTER_SECONDS = 5.0
 
 
 def _parse_tool_calls(raw_calls: list[dict[str, Any]]) -> list[ToolCall]:
@@ -61,6 +65,9 @@ class OpenAICompatibleProvider(BaseLLMProvider):
         min_p: float | None = None,
         repeat_penalty: float | None = None,
         require_api_key: bool = True,
+        max_retries: int = 2,
+        retry_backoff_seconds: float = 0.25,
+        sleep_fn: Callable[[float], None] = time.sleep,
     ) -> None:
         resolved_key = api_key if api_key is not None else (os.getenv("GROQ_API_KEY") or os.getenv("OPENAI_API_KEY") or "")
         if require_api_key and not resolved_key:
@@ -77,6 +84,10 @@ class OpenAICompatibleProvider(BaseLLMProvider):
         self.top_p = _resolve_float_env("VAQUITA_TOP_P", top_p)
         self.min_p = _resolve_float_env("VAQUITA_MIN_P", min_p)
         self.repeat_penalty = _resolve_float_env("VAQUITA_REPEAT_PENALTY", repeat_penalty)
+        env_retries = os.getenv("VAQUITA_MAX_RETRIES")
+        self.max_retries = max(0, int(env_retries) if env_retries else max_retries)
+        self.retry_backoff_seconds = max(0.0, retry_backoff_seconds)
+        self._sleep_fn = sleep_fn
 
     def _build_headers(self) -> dict[str, str]:
         headers = {"Content-Type": "application/json"}
@@ -171,23 +182,65 @@ class OpenAICompatibleProvider(BaseLLMProvider):
                 pass
             raise ProviderError(f"API error ({response.status_code}): {error_msg}")
 
+    def _retry_delay(self, attempt: int, response: requests.Response | None = None) -> float:
+        if response is not None:
+            raw_retry_after = response.headers.get("Retry-After") if hasattr(response, "headers") else None
+            if isinstance(raw_retry_after, str):
+                try:
+                    parsed = float(raw_retry_after.strip())
+                    if parsed >= 0.0:
+                        return min(_MAX_RETRY_AFTER_SECONDS, parsed)
+                except ValueError:
+                    pass
+        return float(self.retry_backoff_seconds * (2**attempt))
+
+    def _post_with_retry(
+        self,
+        endpoint: str,
+        payload: dict[str, Any],
+        *,
+        stream: bool,
+    ) -> requests.Response:
+        headers = self._build_headers()
+        for attempt in range(self.max_retries + 1):
+            try:
+                response = requests.post(
+                    endpoint,
+                    headers=headers,
+                    json=payload,
+                    timeout=self.timeout,
+                    stream=stream,
+                )
+            except (requests.ConnectionError, requests.Timeout) as exc:
+                if attempt < self.max_retries:
+                    self._sleep_fn(self._retry_delay(attempt))
+                    continue
+                raise ProviderError(f"HTTP request failed: {exc}") from exc
+            except requests.RequestException as exc:
+                raise ProviderError(f"HTTP request failed: {exc}") from exc
+
+            if response.status_code in _RETRYABLE_STATUS_CODES and attempt < self.max_retries:
+                delay = self._retry_delay(attempt, response=response)
+                response.close()
+                self._sleep_fn(delay)
+                continue
+
+            self._raise_for_status(response)
+            return response
+
+        raise ProviderError("HTTP request failed after exhausting retries.")
+
     def generate(
         self,
         messages: list[Message],
         tools: list[ToolDefinition] | None = None,
     ) -> LLMResponse:
         endpoint = f"{self.base_url}/chat/completions"
-        try:
-            response = requests.post(
-                endpoint,
-                headers=self._build_headers(),
-                json=self._build_payload(messages, tools=tools, stream=False),
-                timeout=self.timeout,
-            )
-        except requests.RequestException as exc:
-            raise ProviderError(f"HTTP request failed: {exc}") from exc
-
-        self._raise_for_status(response)
+        response = self._post_with_retry(
+            endpoint,
+            self._build_payload(messages, tools=tools, stream=False),
+            stream=False,
+        )
 
         try:
             data = response.json()
@@ -210,18 +263,11 @@ class OpenAICompatibleProvider(BaseLLMProvider):
         on_token: Callable[[str], None] | None = None,
     ) -> LLMResponse:
         endpoint = f"{self.base_url}/chat/completions"
-        try:
-            response = requests.post(
-                endpoint,
-                headers=self._build_headers(),
-                json=self._build_payload(messages, tools=tools, stream=True),
-                timeout=self.timeout,
-                stream=True,
-            )
-        except requests.RequestException as exc:
-            raise ProviderError(f"HTTP request failed: {exc}") from exc
-
-        self._raise_for_status(response)
+        response = self._post_with_retry(
+            endpoint,
+            self._build_payload(messages, tools=tools, stream=True),
+            stream=True,
+        )
 
         text_parts: list[str] = []
         accumulated_calls: dict[int, dict[str, Any]] = {}
