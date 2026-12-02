@@ -118,30 +118,74 @@ vaquita ls -la /var/log
 
 ### Command Flags
 
+- `--version`: Prints the installed Vaquita version and exits.
 - `-y`, `--yes`: Auto-approves mutating commands (e.g. `rm`, `kill`, `systemctl restart`) without interactive confirmation.
 - `--provider`: Selects the provider (`groq`, `llamacpp`, `nvidia`, `openai_compat`).
 - `--teach INTENT TEXT`: Teaches the local intent router a new phrase and retrains.
 - `--no-router`: Disables the local neural intent router.
 - `--no-memory`: Disables persistent profile and episodic memory.
-- `--serve`: Starts the local HTTP/SSE daemon (`--host`, `--port`).
+- `--serve`: Starts the local HTTP/SSE daemon (`--host`, `--port`) with background reminder notifications.
 - `--no-daemon`: Bypasses a running local daemon and executes standalone.
 - `--voice`: Records microphone input for a single voice command (`--voice-duration`).
+- `--speak`: Speaks responses aloud using local offline TTS (`piper` or `espeak-ng`).
 - `--listen`: Runs continuous offline wake-word detection (`--wake-backend`, `--wake-model`).
 
 ```bash
 vaquita --provider llamacpp "estado de la ram"
 vaquita --teach sys_ram "como viene la memoria"
+vaquita --voice --speak
 vaquita -y "create a backup directory in /tmp/backup"
+```
+
+### Built-in Linux Tools
+
+- **Shell & Files**: guarded `bash`, streaming `read_file`, and pruned `search_files`.
+- **Memory**: live `profile.json` facts (`remember_fact`) and SQLite FTS5 episodic memory (`save_episode`, `recall_memory`).
+- **Reminders**: SQLite-backed `set_reminder`, `list_reminders`, `cancel_reminder` (`+30s`, `+15m`, `+2h`, `+1d`, `HH:MM`, ISO) with background `notify-send` alerts in `--serve`.
+- **Desktop & Media**: `media_control` (`playerctl`, `wpctl`/`pactl` + deterministic fast-path), `clipboard` (`wl-clipboard`/`xclip`/`xsel`), `open_target` (`xdg-open`), and `brightness_control` (`brightnessctl`).
+
+### Local HTTP/SSE Daemon (`--serve`)
+
+CORS is restricted to local origins (`localhost`, `127.0.0.1`, `tauri://localhost`, `http://tauri.localhost`, extensible via `VAQUITA_ALLOWED_ORIGINS`) and agent turns are serialized across concurrent requests.
+
+Endpoints:
+- `GET /api/health` — daemon status, version, and active provider.
+- `GET /api/profile` — current profile facts and formatted context.
+- `GET /api/reminders?status=pending|done|cancelled|all` — stored reminders.
+- `POST /api/chat` and `POST /api/chat/stream` — chat and SSE streaming (`token`, `tool_call`, `done`, `error`).
+- `POST /api/voice` — microphone/audio transcription and execution.
+- `POST /api/reset` — clears the active session history.
+- `POST /api/teach` — adds a training phrase to the local intent router.
+
+To run the daemon automatically on login with `systemd --user`, save `~/.config/systemd/user/vaquita.service`:
+
+```ini
+[Unit]
+Description=Vaquita Local Assistant Daemon
+After=graphical-session.target
+
+[Service]
+ExecStart=%h/.local/bin/vaquita --serve
+Restart=on-failure
+
+[Install]
+WantedBy=default.target
+```
+
+Then enable it:
+
+```bash
+systemctl --user enable --now vaquita.service
 ```
 
 ---
 
 ## Safety and Guardrails
 
-1. **Destructive Command Blocking**: Commands matching high-risk destructive patterns (e.g. recursive `rm` targeting root, top-level system directories, or wildcards like `rm -rf *`, `rm -rf /etc`, `mkfs`, fork bombs) are unconditionally blocked by `BashTool`.
-2. **Mutating Command Confirmation**: Non-destructive commands that alter system state (package installations, file removals, process terminations, git resets) require explicit interactive confirmation (`[y/N]`) unless `--yes` is specified.
+1. **Destructive Command Blocking**: Commands matching high-risk destructive patterns (including `sudo`/`env`-wrapped `rm -rf` on system/root/wildcard paths, raw `/dev/*` writes, `chmod -R 777 /`, `mkfs`, fork bombs, and `curl|wget ... | sh|bash`) are unconditionally blocked by `BashTool`.
+2. **Mutating Command Confirmation**: Non-destructive commands that alter system state require explicit interactive confirmation (`[y/N]`) unless `--yes` is specified; daemon and wake-word modes reject mutating commands cleanly without blocking on `stdin`.
 3. **Subprocess Isolation**: Commands run inside isolated process groups (`start_new_session=True`), ensuring child processes and pipelines are terminated when timeouts expire.
-4. **Token Conservation**: Command outputs exceeding line or character thresholds are truncated to preserve context budget.
+4. **Token Conservation**: Command outputs and file/clipboard reads exceeding thresholds are truncated to preserve context budget.
 
 ---
 
