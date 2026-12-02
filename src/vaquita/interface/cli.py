@@ -85,6 +85,7 @@ def build_agent(
     enable_reminders: bool = True,
     enable_file_tools: bool = True,
     enable_media_tools: bool = True,
+    enable_desktop_tools: bool = True,
     confirm_fn: Callable[[str], bool] | None = None,
     reminder_store: object | None = None,
 ) -> VaquitaAgent:
@@ -105,6 +106,7 @@ def build_agent(
         enable_reminders=enable_reminders,
         enable_file_tools=enable_file_tools,
         enable_media_tools=enable_media_tools,
+        enable_desktop_tools=enable_desktop_tools,
     )
 
 

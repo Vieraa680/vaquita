@@ -61,6 +61,9 @@ _SPANISH_TOOL_CUES: dict[str, frozenset[str]] = {
     ),
     "read_file": frozenset({"archivo", "archivos", "fichero", "leer", "lee", "lineas", "linea"}),
     "search_files": frozenset({"archivo", "archivos", "busca", "buscar", "codigo", "carpeta", "directorio"}),
+    "clipboard": frozenset({"portapapeles", "clipboard", "copiado", "copia", "copiar", "pegar", "pegado"}),
+    "open_target": frozenset({"abri", "abrir", "abre", "navegador", "enlace", "link", "url", "web"}),
+    "brightness_control": frozenset({"brillo", "pantalla", "luminosidad", "backlight"}),
 }
 _TOOL_KEYWORD_STOPWORDS = frozenset(
     {

@@ -178,3 +178,9 @@ def test_create_agent_fast_path_uses_media_tool_when_enabled() -> None:
     assert reply == "Media paused"
     mock_media.assert_called_once_with(action="pause", value=None)
     mock_provider.generate.assert_not_called()
+
+
+def test_create_agent_with_desktop_tools_enabled() -> None:
+    agent = create_agent(provider=MagicMock(), enable_desktop_tools=True)
+    tool_names = [t.name for t in agent.tool_definitions]
+    assert {"clipboard", "open_target", "brightness_control"}.issubset(tool_names)
