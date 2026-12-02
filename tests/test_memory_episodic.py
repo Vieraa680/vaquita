@@ -50,3 +50,66 @@ def test_episodic_memory_store_lifecycle_and_relevance_search(tmp_path: Path) ->
     assert store.delete(id_3) is True
     assert store.delete("non_existent_id") is False
     assert len(store.search("cafe")) == 0
+
+
+def test_episodic_memory_matches_tags_and_prefers_recent_entries(tmp_path: Path) -> None:
+    import sqlite3
+    from datetime import datetime, timedelta, timezone
+
+    db_file = tmp_path / "memory.db"
+    store = EpisodicMemoryStore(db_path=db_file)
+
+    tag_only_id = store.store(
+        content="Deploy listo en produccion",
+        category="work",
+        tags=["kubernetes", "helm"],
+    )
+    tag_results = store.search("kubernetes")
+    assert [r.id for r in tag_results] == [tag_only_id]
+
+    older_id = store.store(content="Backup mensual postgres", category="system")
+    newer_id = store.store(content="Backup mensual postgres", category="system")
+
+    old_ts = (datetime.now(timezone.utc) - timedelta(days=90)).isoformat()
+    with sqlite3.connect(db_file) as conn:
+        conn.execute("UPDATE episodes SET created_at = ? WHERE id = ?", (old_ts, older_id))
+        conn.commit()
+
+    ranked = store.search("backup postgres", limit=2)
+    assert [r.id for r in ranked] == [newer_id, older_id]
+    assert ranked[0].score > ranked[1].score
+
+
+def test_episodic_memory_backfills_legacy_database_into_fts5(tmp_path: Path) -> None:
+    import sqlite3
+
+    db_file = tmp_path / "legacy.db"
+    with sqlite3.connect(db_file) as conn:
+        conn.execute(
+            """
+            CREATE TABLE episodes (
+                id TEXT PRIMARY KEY,
+                content TEXT NOT NULL,
+                category TEXT NOT NULL DEFAULT 'general',
+                tags TEXT NOT NULL DEFAULT '[]',
+                created_at TEXT NOT NULL
+            )
+            """
+        )
+        conn.execute(
+            """
+            INSERT INTO episodes (id, content, category, tags, created_at)
+            VALUES ('legacy1', 'Migracion de servidor antiguo', 'infra', '["docker", "arch"]', '2026-01-01T00:00:00+00:00')
+            """
+        )
+        conn.commit()
+
+    store = EpisodicMemoryStore(db_path=db_file)
+    by_content = store.search("migracion servidor")
+    assert [r.id for r in by_content] == ["legacy1"]
+
+    by_tag = store.search("docker")
+    assert [r.id for r in by_tag] == ["legacy1"]
+
+    assert store.delete("legacy1") is True
+    assert store.search("migracion") == []
