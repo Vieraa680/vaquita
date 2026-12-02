@@ -2,6 +2,7 @@ import io
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import tempfile
@@ -12,7 +13,9 @@ import requests
 from vaquita.core.voice import (
     BaseAudioRecorder,
     BaseAudioTranscriber,
+    BaseSpeechSynthesizer,
     RecordingError,
+    SpeechSynthesisError,
     TranscriptionError,
 )
 
@@ -179,3 +182,155 @@ class VoskAudioTranscriber(BaseAudioTranscriber):
         except json.JSONDecodeError as exc:
             raise TranscriptionError(f"Invalid Vosk transcription output: {exc}") from exc
         return str(payload.get("text", "")).strip()
+
+
+_FENCED_CODE_RE = re.compile(r"```[\s\S]*?```")
+_MARKDOWN_SYMBOLS_RE = re.compile(r"[`*_#]+")
+
+
+def clean_text_for_speech(text: str, max_chars: int = 800) -> str:
+    without_code = _FENCED_CODE_RE.sub(" ", text)
+    plain = _MARKDOWN_SYMBOLS_RE.sub("", without_code)
+    collapsed = " ".join(plain.split())
+    if len(collapsed) > max_chars:
+        return collapsed[:max_chars].rsplit(" ", 1)[0]
+    return collapsed
+
+
+def _find_audio_player() -> str | None:
+    for binary in ("pw-play", "paplay", "aplay"):
+        path = shutil.which(binary)
+        if path:
+            return path
+    return None
+
+
+class LocalSpeechSynthesizer(BaseSpeechSynthesizer):
+    """Offline text-to-speech synthesizer backed by piper or espeak-ng/espeak."""
+
+    def __init__(
+        self,
+        backend: str = "auto",
+        model_path: Path | str | None = None,
+        language: str | None = None,
+        timeout_seconds: float = 30.0,
+    ) -> None:
+        normalized_backend = backend.strip().lower()
+        if normalized_backend not in ("auto", "piper", "espeak"):
+            raise ValueError(
+                f"Unknown TTS backend '{backend}'. Supported: auto, piper, espeak."
+            )
+        self.backend = normalized_backend
+        env_model = os.getenv("VAQUITA_PIPER_MODEL")
+        raw_model = model_path if model_path is not None else env_model
+        self.model_path: Path | None = Path(raw_model).expanduser() if raw_model else None
+        self.language: str = (language or os.getenv("VAQUITA_VOICE_LANG") or "es").strip()
+        self.timeout_seconds = timeout_seconds
+
+    @staticmethod
+    def is_available(model_path: Path | str | None = None) -> bool:
+        raw_model = model_path if model_path is not None else os.getenv("VAQUITA_PIPER_MODEL")
+        piper_ready = (
+            shutil.which("piper") is not None
+            and raw_model is not None
+            and Path(raw_model).expanduser().is_file()
+            and _find_audio_player() is not None
+        )
+        espeak_ready = (shutil.which("espeak-ng") or shutil.which("espeak")) is not None
+        return piper_ready or espeak_ready
+
+    def _speak_piper(self, clean_text: str) -> None:
+        piper_bin = shutil.which("piper")
+        if piper_bin is None:
+            raise SpeechSynthesisError("'piper' binary is not installed.")
+        if self.model_path is None or not self.model_path.is_file():
+            raise SpeechSynthesisError(
+                "Piper model file is not configured or does not exist (set VAQUITA_PIPER_MODEL)."
+            )
+        player_bin = _find_audio_player()
+        if player_bin is None:
+            raise SpeechSynthesisError(
+                "No audio player found for Piper output (install pw-play, paplay, or aplay)."
+            )
+
+        with tempfile.NamedTemporaryFile(suffix=".wav", delete=False) as tmp:
+            tmp_path = Path(tmp.name)
+
+        try:
+            synth = subprocess.run(
+                [piper_bin, "--model", str(self.model_path), "--output_file", str(tmp_path)],
+                input=clean_text.encode("utf-8"),
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                timeout=self.timeout_seconds,
+                check=False,
+            )
+            if synth.returncode != 0:
+                err = synth.stderr.decode("utf-8", errors="replace").strip()
+                raise SpeechSynthesisError(f"Piper synthesis failed ({synth.returncode}): {err}")
+
+            play = subprocess.run(
+                [player_bin, str(tmp_path)],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                timeout=self.timeout_seconds,
+                check=False,
+            )
+            if play.returncode != 0:
+                err = play.stderr.decode("utf-8", errors="replace").strip()
+                raise SpeechSynthesisError(f"Audio playback failed ({play.returncode}): {err}")
+        except subprocess.TimeoutExpired as exc:
+            raise SpeechSynthesisError("Speech synthesis timed out.") from exc
+        finally:
+            tmp_path.unlink(missing_ok=True)
+
+    def _speak_espeak(self, clean_text: str) -> None:
+        binary = shutil.which("espeak-ng") or shutil.which("espeak")
+        if binary is None:
+            raise SpeechSynthesisError("Neither 'espeak-ng' nor 'espeak' is installed.")
+
+        try:
+            proc = subprocess.run(
+                [binary, "-v", self.language, clean_text],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                timeout=self.timeout_seconds,
+                check=False,
+            )
+        except subprocess.TimeoutExpired as exc:
+            raise SpeechSynthesisError("espeak synthesis timed out.") from exc
+
+        if proc.returncode != 0:
+            err = proc.stderr.decode("utf-8", errors="replace").strip()
+            raise SpeechSynthesisError(f"espeak synthesis failed ({proc.returncode}): {err}")
+
+    def speak(self, text: str) -> None:
+        clean_text = clean_text_for_speech(text)
+        if not clean_text:
+            return
+
+        if self.backend == "piper":
+            self._speak_piper(clean_text)
+            return
+
+        if self.backend == "espeak":
+            self._speak_espeak(clean_text)
+            return
+
+        piper_ready = (
+            shutil.which("piper") is not None
+            and self.model_path is not None
+            and self.model_path.is_file()
+            and _find_audio_player() is not None
+        )
+        if piper_ready:
+            self._speak_piper(clean_text)
+            return
+
+        if shutil.which("espeak-ng") or shutil.which("espeak"):
+            self._speak_espeak(clean_text)
+            return
+
+        raise SpeechSynthesisError(
+            "No local TTS backend available (install espeak-ng or configure piper with VAQUITA_PIPER_MODEL)."
+        )

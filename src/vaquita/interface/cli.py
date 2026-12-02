@@ -17,7 +17,13 @@ from vaquita.core.providers import (
     ToolCall,
 )
 from vaquita.core.router import IntentRoute
-from vaquita.core.voice import BaseWakeWordListener, WakeWordEvent, WakeWordModelError
+from vaquita.core.voice import (
+    BaseSpeechSynthesizer,
+    BaseWakeWordListener,
+    SpeechSynthesisError,
+    WakeWordEvent,
+    WakeWordModelError,
+)
 
 
 def _trigger_hud(action: str = "toggle") -> bool:
@@ -110,11 +116,35 @@ def build_agent(
     )
 
 
+def _resolve_synthesizer(enabled: bool) -> BaseSpeechSynthesizer | None:
+    if not enabled:
+        return None
+    from vaquita.factory import create_synthesizer
+
+    synthesizer = create_synthesizer()
+    if synthesizer is None:
+        print(
+            "[tts] No local TTS backend available (install espeak-ng or configure piper).",
+            file=sys.stderr,
+        )
+    return synthesizer
+
+
+def _maybe_speak(text: str, synthesizer: BaseSpeechSynthesizer | None) -> None:
+    if synthesizer is None or not text.strip():
+        return
+    try:
+        synthesizer.speak(text)
+    except SpeechSynthesisError as exc:
+        print(f"[tts] Error: {exc}", file=sys.stderr)
+
+
 def _try_daemon_stream(
     host: str,
     port: int,
     prompt: str,
     requested_provider: str | None = None,
+    synthesizer: BaseSpeechSynthesizer | None = None,
 ) -> int | None:
     base_url = f"http://{host}:{port}"
     try:
@@ -166,10 +196,12 @@ def _try_daemon_stream(
                     detail = cmd if cmd else args_obj
                     print(f"[{tool_name}] {detail}")
                 elif current_event == "done":
+                    final_text = str(payload.get("response", ""))
                     if streamed:
                         print()
-                    elif payload.get("response"):
-                        print(str(payload["response"]))
+                    elif final_text:
+                        print(final_text)
+                    _maybe_speak(final_text, synthesizer)
                     return 0
                 elif current_event == "error":
                     if streamed:
@@ -206,7 +238,11 @@ def _teach_intent(
     return 0
 
 
-def _execute_and_print(agent: VaquitaAgent, prompt: str) -> None:
+def _execute_and_print(
+    agent: VaquitaAgent,
+    prompt: str,
+    synthesizer: BaseSpeechSynthesizer | None = None,
+) -> None:
     if isinstance(agent, VaquitaAgent) and isinstance(agent.provider, StreamingLLMProvider):
         streamed = False
 
@@ -220,13 +256,18 @@ def _execute_and_print(agent: VaquitaAgent, prompt: str) -> None:
             print()
         elif response:
             print(response)
+        _maybe_speak(response, synthesizer)
         return
 
     response = agent.run(prompt)
     print(response)
+    _maybe_speak(response, synthesizer)
 
 
-def run_interactive(agent: VaquitaAgent) -> None:
+def run_interactive(
+    agent: VaquitaAgent,
+    synthesizer: BaseSpeechSynthesizer | None = None,
+) -> None:
     print("Vaquita - Terminal Assistant (type 'exit' to quit, 'clear' to reset history)")
     while True:
         try:
@@ -252,7 +293,7 @@ def run_interactive(agent: VaquitaAgent) -> None:
             continue
 
         try:
-            _execute_and_print(agent, user_input)
+            _execute_and_print(agent, user_input, synthesizer=synthesizer)
         except ProviderError as exc:
             print(f"Error: {exc}", file=sys.stderr)
 
@@ -355,6 +396,7 @@ def _run_listen(args: argparse.Namespace) -> int:
         return 1
 
     active_agent: VaquitaAgent | None = None
+    synthesizer = _resolve_synthesizer(args.speak)
 
     def on_wake_cli(evt: WakeWordEvent) -> None:
         nonlocal active_agent
@@ -373,6 +415,7 @@ def _run_listen(args: argparse.Namespace) -> int:
             try:
                 resp = active_agent.run(evt.command)
                 print(f"\n[vaquita] {resp}\n")
+                _maybe_speak(resp, synthesizer)
             except Exception as exc:
                 print(f"Error procesando comando: {exc}", file=sys.stderr)
 
@@ -439,6 +482,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         "--voice",
         action="store_true",
         help="Record a voice command from microphone and process it directly.",
+    )
+    parser.add_argument(
+        "--speak",
+        action="store_true",
+        help="Speak responses aloud using local offline TTS (piper or espeak-ng).",
     )
     parser.add_argument(
         "--voice-duration",
@@ -517,6 +565,7 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     prompt_tokens = list(args.prompt) + remaining
     prompt_text = " ".join(prompt_tokens).strip()
+    synthesizer = _resolve_synthesizer(args.speak)
 
     if prompt_text and not args.voice and not args.no_daemon and args.router and args.memory:
         daemon_exit = _try_daemon_stream(
@@ -524,6 +573,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             port=args.port,
             prompt=prompt_text,
             requested_provider=args.provider,
+            synthesizer=synthesizer,
         )
         if daemon_exit is not None:
             return daemon_exit
@@ -572,13 +622,13 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     if prompt_text:
         try:
-            _execute_and_print(agent, prompt_text)
+            _execute_and_print(agent, prompt_text, synthesizer=synthesizer)
             return 0
         except ProviderError as exc:
             print(f"Error: {exc}", file=sys.stderr)
             return 1
 
-    run_interactive(agent)
+    run_interactive(agent, synthesizer=synthesizer)
     return 0
 
 

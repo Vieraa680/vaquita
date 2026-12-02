@@ -19,6 +19,10 @@ class WakeWordModelError(VoiceError):
     """Raised when a wake word model cannot be loaded or initialized."""
 
 
+class SpeechSynthesisError(VoiceError):
+    """Raised when local text-to-speech synthesis fails."""
+
+
 @dataclass
 class WakeWordEvent:
     wake_word: str
@@ -63,5 +67,12 @@ class BaseWakeWordListener(Protocol):
 
     def stop(self) -> None:
         """Stop listening."""
+        ...
+
+
+@runtime_checkable
+class BaseSpeechSynthesizer(Protocol):
+    def speak(self, text: str) -> None:
+        """Synthesize and play text aloud locally."""
         ...
 

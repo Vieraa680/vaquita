@@ -345,3 +345,18 @@ def test_main_daemon_stream_prints_tool_call_events(capsys: pytest.CaptureFixtur
         assert "Uptime OK" in out
     finally:
         server.stop()
+
+
+def test_main_speak_flag_invokes_synthesizer(capsys: pytest.CaptureFixture[str]) -> None:
+    mock_agent = MagicMock()
+    mock_agent.run.return_value = "Respuesta hablada"
+    mock_synth = MagicMock()
+
+    with (
+        patch("vaquita.interface.cli.build_agent", return_value=mock_agent),
+        patch("vaquita.factory.create_synthesizer", return_value=mock_synth),
+    ):
+        code = main(["--no-daemon", "--speak", "hola"])
+        assert code == 0
+        mock_synth.speak.assert_called_once_with("Respuesta hablada")
+        assert "Respuesta hablada" in capsys.readouterr().out

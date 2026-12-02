@@ -12,14 +12,19 @@ from vaquita.core.agent import VaquitaAgent
 from vaquita.core.voice import (
     BaseAudioRecorder,
     BaseAudioTranscriber,
+    BaseSpeechSynthesizer,
     RecordingError,
+    SpeechSynthesisError,
     TranscriptionError,
     VoiceError,
 )
+from vaquita.factory import create_synthesizer
 from vaquita.infrastructure.voice import (
     GroqAudioTranscriber,
     LocalAudioRecorder,
+    LocalSpeechSynthesizer,
     VoskAudioTranscriber,
+    clean_text_for_speech,
 )
 from vaquita.interface.server import VaquitaServer
 
@@ -138,3 +143,58 @@ def test_server_voice_endpoint_success(running_voice_server: VaquitaServer) -> N
         data = json.loads(resp.read().decode("utf-8"))
         assert data["transcribed_prompt"] == "reproduce mi música"
         assert "Reproduciendo" in data["response"]
+
+
+def test_clean_text_for_speech_strips_markdown_and_code() -> None:
+    raw = "## Resumen\nUsá **`ls -la`**\n```bash\necho secret\n```\nListo."
+    assert clean_text_for_speech(raw) == "Resumen Usá ls -la Listo."
+
+
+def test_local_speech_synthesizer_espeak_and_missing_binary() -> None:
+    synth = LocalSpeechSynthesizer(backend="espeak", language="es")
+    assert isinstance(synth, BaseSpeechSynthesizer)
+
+    with (
+        patch("vaquita.infrastructure.voice.shutil.which", side_effect=lambda b: "/usr/bin/espeak-ng" if b == "espeak-ng" else None),
+        patch(
+            "vaquita.infrastructure.voice.subprocess.run",
+            return_value=subprocess.CompletedProcess([], 0, stdout=b"", stderr=b""),
+        ) as mock_run,
+    ):
+        synth.speak("**Hola** `vaquita`")
+        assert mock_run.call_args.args[0] == ["/usr/bin/espeak-ng", "-v", "es", "Hola vaquita"]
+
+    with patch("vaquita.infrastructure.voice.shutil.which", return_value=None):
+        with pytest.raises(SpeechSynthesisError):
+            synth.speak("Hola")
+
+
+def test_local_speech_synthesizer_piper_and_factory(tmp_path: Path) -> None:
+    model = tmp_path / "es_AR.onnx"
+    model.write_bytes(b"fake-onnx")
+    synth = LocalSpeechSynthesizer(backend="piper", model_path=model)
+
+    def fake_which(name: str) -> str | None:
+        if name == "piper":
+            return "/usr/bin/piper"
+        if name == "paplay":
+            return "/usr/bin/paplay"
+        return None
+
+    with (
+        patch("vaquita.infrastructure.voice.shutil.which", side_effect=fake_which),
+        patch(
+            "vaquita.infrastructure.voice.subprocess.run",
+            return_value=subprocess.CompletedProcess([], 0, stdout=b"", stderr=b""),
+        ) as mock_run,
+    ):
+        synth.speak("Todo listo")
+        assert mock_run.call_count == 2
+        assert mock_run.call_args_list[0].args[0][0] == "/usr/bin/piper"
+        assert mock_run.call_args_list[1].args[0][0] == "/usr/bin/paplay"
+
+        auto_synth = create_synthesizer(backend="auto", model_path=str(model))
+        assert auto_synth is not None
+
+    with patch("vaquita.infrastructure.voice.shutil.which", return_value=None):
+        assert create_synthesizer(backend="auto") is None

@@ -15,6 +15,7 @@ from vaquita.core.router import BaseIntentRouter, IntentRoute
 from vaquita.core.voice import (
     BaseAudioRecorder,
     BaseAudioTranscriber,
+    BaseSpeechSynthesizer,
     BaseWakeWordDetector,
     BaseWakeWordListener,
     WakeWordModelError,
@@ -26,6 +27,7 @@ from vaquita.infrastructure.openai_compat import OpenAICompatibleProvider
 from vaquita.infrastructure.voice import (
     GroqAudioTranscriber,
     LocalAudioRecorder,
+    LocalSpeechSynthesizer,
     VoskAudioTranscriber,
 )
 from vaquita.infrastructure.vosk_wake import VoskWakeWordDetector
@@ -90,6 +92,32 @@ def create_notifier() -> BaseNotifier:
 
 def create_audio_recorder(sample_rate: int = 16000) -> BaseAudioRecorder:
     return LocalAudioRecorder(sample_rate=sample_rate)
+
+
+def create_synthesizer(
+    backend: str | None = None,
+    model_path: str | None = None,
+    language: str | None = None,
+) -> BaseSpeechSynthesizer | None:
+    selected = (backend or os.getenv("VAQUITA_TTS_BACKEND") or "auto").lower()
+
+    if selected in ("piper", "espeak"):
+        return LocalSpeechSynthesizer(
+            backend=selected,
+            model_path=model_path,
+            language=language,
+        )
+
+    if selected == "auto":
+        if not LocalSpeechSynthesizer.is_available(model_path=model_path):
+            return None
+        return LocalSpeechSynthesizer(
+            backend="auto",
+            model_path=model_path,
+            language=language,
+        )
+
+    raise ValueError(f"Unknown TTS backend '{selected}'. Supported: auto, piper, espeak.")
 
 
 def create_transcriber(
