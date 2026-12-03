@@ -284,14 +284,22 @@ def create_fast_path(
     enable_media_tools: bool = False,
     enable_desktop_tools: bool = False,
 ) -> BaseFastPath:
-    media_handler = None
-    brightness_handler = None
+    media_handler: Callable[[str, int | None], str] | None = None
+    brightness_handler: Callable[[str, int | None], str] | None = None
     if enable_media_tools:
         media_tool = MediaControlTool()
-        media_handler = lambda action, value: media_tool.execute(action=action, value=value)
+
+        def _handle_media(action: str, value: int | None) -> str:
+            return media_tool.execute(action=action, value=value)
+
+        media_handler = _handle_media
     if enable_desktop_tools:
         brightness_tool = BrightnessControlTool()
-        brightness_handler = lambda action, value: brightness_tool.execute(action=action, value=value)
+
+        def _handle_brightness(action: str, value: int | None) -> str:
+            return brightness_tool.execute(action=action, value=value)
+
+        brightness_handler = _handle_brightness
     return LocalFastPath(
         media_handler=media_handler,
         brightness_handler=brightness_handler,

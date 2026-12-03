@@ -1,5 +1,4 @@
 from pathlib import Path
-import pytest
 
 from vaquita.core.router import BaseIntentRouter, IntentRoute
 from vaquita.neural.intent import IntentClassifier

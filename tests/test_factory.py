@@ -2,7 +2,6 @@ from pathlib import Path
 from unittest.mock import MagicMock, patch
 import pytest
 
-from vaquita.core.providers import BaseLLMProvider, ProviderAuthError
 from vaquita.core.router import BaseIntentRouter
 from vaquita.factory import (
     create_agent,

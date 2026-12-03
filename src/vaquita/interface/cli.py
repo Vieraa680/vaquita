@@ -516,6 +516,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         help="Run Vaquita as a local background HTTP daemon for desktop/mobile clients.",
     )
     parser.add_argument(
+        "--install-service",
+        action="store_true",
+        help="Install and enable the systemd --user daemon service.",
+    )
+    parser.add_argument(
         "--hud",
         "--toggle",
         dest="hud",
@@ -594,6 +599,17 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     if args.teach is not None:
         return _teach_intent(args.teach[0], args.teach[1])
+
+    if args.install_service:
+        from vaquita.infrastructure.systemd import SystemdServiceError, install_user_service
+
+        try:
+            unit_path = install_user_service(host=args.host, port=args.port)
+        except SystemdServiceError as exc:
+            print(f"Error installing service: {exc}", file=sys.stderr)
+            return 1
+        print(f"Installed and enabled systemd user service: {unit_path}")
+        return 0
 
     if args.hud:
         if _trigger_hud("toggle"):

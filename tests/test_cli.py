@@ -406,3 +406,23 @@ def test_main_daemon_stream_handles_confirm_required(capsys: pytest.CaptureFixtu
         assert "Hecho" in capsys.readouterr().out
     finally:
         server.stop()
+
+
+def test_main_install_service_flag(capsys: pytest.CaptureFixture[str], tmp_path: object) -> None:
+    from pathlib import Path
+    from vaquita.infrastructure.systemd import SystemdServiceError
+
+    unit = Path(str(tmp_path)) / "vaquita.service"
+    with patch("vaquita.infrastructure.systemd.install_user_service", return_value=unit) as mock_install:
+        code = main(["--install-service", "--port", "8899"])
+    assert code == 0
+    mock_install.assert_called_once_with(host="127.0.0.1", port=8899)
+    assert "Installed and enabled" in capsys.readouterr().out
+
+    with patch(
+        "vaquita.infrastructure.systemd.install_user_service",
+        side_effect=SystemdServiceError("no systemd"),
+    ):
+        err_code = main(["--install-service"])
+    assert err_code == 1
+    assert "no systemd" in capsys.readouterr().err
