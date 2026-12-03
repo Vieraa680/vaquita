@@ -1,6 +1,8 @@
+from collections.abc import Callable
 import os
 from pathlib import Path
 import re
+import tempfile
 from typing import Any
 
 from vaquita.core.providers import ToolDefinition
@@ -10,12 +12,56 @@ _SKIP_DIRS = frozenset({".git", ".venv", "__pycache__", "node_modules", "target"
 _MAX_OUTPUT_CHARS = 8000
 _DEFAULT_LINE_WINDOW = 200
 _MAX_SEARCH_FILE_BYTES = 2 * 1024 * 1024
+_MAX_WRITE_CHARS = 200_000
+_PROTECTED_ROOTS = (
+    Path("/etc"),
+    Path("/boot"),
+    Path("/bin"),
+    Path("/sbin"),
+    Path("/usr"),
+    Path("/lib"),
+    Path("/lib64"),
+    Path("/proc"),
+    Path("/sys"),
+    Path("/dev"),
+)
 
 
 def _is_binary_file(path: Path) -> bool:
     with path.open("rb") as handle:
         sample = handle.read(8192)
     return b"\x00" in sample
+
+
+def _is_protected_path(target: Path) -> bool:
+    resolved = target.expanduser().resolve(strict=False)
+    if resolved == Path("/"):
+        return True
+    for protected in _PROTECTED_ROOTS:
+        if resolved == protected or protected in resolved.parents:
+            return True
+    return False
+
+
+def _atomic_write_text(target: Path, content: str) -> None:
+    target.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path: Path | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            dir=target.parent,
+            prefix=f".{target.name}.",
+            suffix=".tmp",
+            delete=False,
+        ) as tmp:
+            tmp_path = Path(tmp.name)
+            tmp.write(content)
+        tmp_path.replace(target)
+    except Exception:
+        if tmp_path is not None:
+            tmp_path.unlink(missing_ok=True)
+        raise
 
 
 class ReadFileTool(BaseTool):
@@ -169,3 +215,168 @@ class SearchFilesTool(BaseTool):
                     continue
 
         return "\n".join(matches) if matches else "No matches found."
+
+
+class WriteFileTool(BaseTool):
+    """Guarded tool to create or overwrite text files atomically with confirmation."""
+
+    def __init__(self, confirm_fn: Callable[[str], bool] | None = None) -> None:
+        self.confirm_fn = confirm_fn
+
+    @property
+    def definition(self) -> ToolDefinition:
+        return ToolDefinition(
+            name="write_file",
+            description=(
+                "Create a new text file or overwrite an existing one (set overwrite=true to replace existing files)."
+            ),
+            parameters={
+                "type": "object",
+                "properties": {
+                    "path": {
+                        "type": "string",
+                        "description": "Target file path to write.",
+                    },
+                    "content": {
+                        "type": "string",
+                        "description": "Full UTF-8 text content to write.",
+                    },
+                    "overwrite": {
+                        "type": "boolean",
+                        "description": "Allow overwriting an existing file (default: false).",
+                    },
+                },
+                "required": ["path", "content"],
+            },
+        )
+
+    def execute(self, **kwargs: Any) -> str:
+        raw_path = str(kwargs.get("path", "")).strip()
+        if not raw_path:
+            return "Error: path must not be empty."
+
+        raw_content = kwargs.get("content")
+        if raw_content is None:
+            return "Error: content must not be None."
+        content = str(raw_content)
+        if len(content) > _MAX_WRITE_CHARS:
+            return f"Error: content exceeds maximum allowed length ({_MAX_WRITE_CHARS} chars)."
+
+        target = Path(raw_path).expanduser()
+        if _is_protected_path(target):
+            return f"Execution blocked: refusing to write protected system path '{raw_path}'."
+        if target.exists() and target.is_dir():
+            return f"Error: '{raw_path}' is a directory."
+
+        overwrite = bool(kwargs.get("overwrite", False))
+        if target.exists() and not overwrite:
+            return (
+                f"Error: file '{raw_path}' already exists. "
+                "Use edit_file for targeted changes or pass overwrite=true."
+            )
+
+        action_label = f"write_file {target} ({len(content)} chars)"
+        if self.confirm_fn and not self.confirm_fn(action_label):
+            return f"Execution cancelled by user for: '{action_label}'"
+
+        try:
+            _atomic_write_text(target, content)
+        except OSError as exc:
+            return f"Error writing '{raw_path}': {exc}"
+        return f"Wrote {len(content)} characters to '{target}'."
+
+
+class EditFileTool(BaseTool):
+    """Guarded tool for exact text replacements inside existing UTF-8 files."""
+
+    def __init__(self, confirm_fn: Callable[[str], bool] | None = None) -> None:
+        self.confirm_fn = confirm_fn
+
+    @property
+    def definition(self) -> ToolDefinition:
+        return ToolDefinition(
+            name="edit_file",
+            description=(
+                "Replace exact text in an existing file atomically. "
+                "Fails if old_text matches multiple locations unless replace_all=true."
+            ),
+            parameters={
+                "type": "object",
+                "properties": {
+                    "path": {
+                        "type": "string",
+                        "description": "Path to the existing text file to edit.",
+                    },
+                    "old_text": {
+                        "type": "string",
+                        "description": "Exact existing text to replace.",
+                    },
+                    "new_text": {
+                        "type": "string",
+                        "description": "Replacement text.",
+                    },
+                    "replace_all": {
+                        "type": "boolean",
+                        "description": "Replace all occurrences instead of requiring a unique match (default: false).",
+                    },
+                },
+                "required": ["path", "old_text", "new_text"],
+            },
+        )
+
+    def execute(self, **kwargs: Any) -> str:
+        raw_path = str(kwargs.get("path", "")).strip()
+        if not raw_path:
+            return "Error: path must not be empty."
+
+        old_text = kwargs.get("old_text")
+        new_text = kwargs.get("new_text")
+        if old_text is None or str(old_text) == "":
+            return "Error: old_text must not be empty."
+        if new_text is None:
+            return "Error: new_text must not be None."
+
+        old_str = str(old_text)
+        new_str = str(new_text)
+        if old_str == new_str:
+            return "Error: new_text must differ from old_text."
+
+        target = Path(raw_path).expanduser()
+        if _is_protected_path(target):
+            return f"Execution blocked: refusing to edit protected system path '{raw_path}'."
+        if not target.exists():
+            return f"Error: file '{raw_path}' does not exist."
+        if not target.is_file():
+            return f"Error: '{raw_path}' is not a regular file."
+
+        try:
+            if _is_binary_file(target):
+                return f"Error: '{raw_path}' appears to be a binary file."
+            original = target.read_text(encoding="utf-8")
+        except (UnicodeDecodeError, OSError) as exc:
+            return f"Error reading '{raw_path}': {exc}"
+
+        occurrences = original.count(old_str)
+        if occurrences == 0:
+            return f"Error: old_text not found in '{raw_path}'."
+
+        replace_all = bool(kwargs.get("replace_all", False))
+        if occurrences > 1 and not replace_all:
+            return (
+                f"Error: old_text matches {occurrences} locations in '{raw_path}'. "
+                "Provide more surrounding context or set replace_all=true."
+            )
+
+        applied_count = occurrences if replace_all else 1
+        updated = original.replace(old_str, new_str) if replace_all else original.replace(old_str, new_str, 1)
+
+        plural = "s" if applied_count != 1 else ""
+        action_label = f"edit_file {target} ({applied_count} replacement{plural})"
+        if self.confirm_fn and not self.confirm_fn(action_label):
+            return f"Execution cancelled by user for: '{action_label}'"
+
+        try:
+            _atomic_write_text(target, updated)
+        except OSError as exc:
+            return f"Error writing '{raw_path}': {exc}"
+        return f"Edited '{target}' ({applied_count} replacement{plural} applied)."

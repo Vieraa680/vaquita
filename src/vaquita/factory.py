@@ -48,7 +48,12 @@ from vaquita.tools.desktop import (
     ClipboardTool,
     OpenTargetTool,
 )
-from vaquita.tools.files import ReadFileTool, SearchFilesTool
+from vaquita.tools.files import (
+    EditFileTool,
+    ReadFileTool,
+    SearchFilesTool,
+    WriteFileTool,
+)
 from vaquita.tools.media import MediaControlTool
 from vaquita.tools.memory import (
     RecallMemoryTool,
@@ -275,13 +280,22 @@ def create_provider(
     return primary
 
 
-def create_fast_path(enable_media_tools: bool = False) -> BaseFastPath:
+def create_fast_path(
+    enable_media_tools: bool = False,
+    enable_desktop_tools: bool = False,
+) -> BaseFastPath:
+    media_handler = None
+    brightness_handler = None
     if enable_media_tools:
         media_tool = MediaControlTool()
-        return LocalFastPath(
-            media_handler=lambda action, value: media_tool.execute(action=action, value=value)
-        )
-    return LocalFastPath()
+        media_handler = lambda action, value: media_tool.execute(action=action, value=value)
+    if enable_desktop_tools:
+        brightness_tool = BrightnessControlTool()
+        brightness_handler = lambda action, value: brightness_tool.execute(action=action, value=value)
+    return LocalFastPath(
+        media_handler=media_handler,
+        brightness_handler=brightness_handler,
+    )
 
 
 def create_agent(
@@ -340,7 +354,14 @@ def create_agent(
                 ]
             )
         if enable_file_tools:
-            resolved_tools.extend([ReadFileTool(), SearchFilesTool()])
+            resolved_tools.extend(
+                [
+                    ReadFileTool(),
+                    SearchFilesTool(),
+                    WriteFileTool(confirm_fn=resolved_confirm),
+                    EditFileTool(confirm_fn=resolved_confirm),
+                ]
+            )
         if enable_media_tools:
             resolved_tools.append(MediaControlTool())
         if enable_desktop_tools:
@@ -366,7 +387,10 @@ def create_agent(
 
     resolved_fast_path = fast_path
     if resolved_fast_path is None and enable_fast_path:
-        resolved_fast_path = create_fast_path(enable_media_tools=enable_media_tools)
+        resolved_fast_path = create_fast_path(
+            enable_media_tools=enable_media_tools,
+            enable_desktop_tools=enable_desktop_tools,
+        )
 
     return VaquitaAgent(
         provider=resolved_provider,

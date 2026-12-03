@@ -86,6 +86,18 @@ _MEDIA_VOL_DOWN_RE = re.compile(
 _MEDIA_VOL_SET_RE = re.compile(
     r"^(?:(?:pon|pone|poner|fija|fijar|deja|dejar)\s+(?:el\s+)?)?volumen\s+(?:al|en|a)\s+(\d{1,3})(?:\s*(?:%|por\s*ciento))?$"
 )
+_BRIGHTNESS_GET_RE = re.compile(
+    r"^(?:(?:dime|decime|mostrame|muestrame|cual es|cuanto)\s+)?(?:el\s+)?brillo(?:\s+(?:actual|de la pantalla|tengo))?$"
+)
+_BRIGHTNESS_UP_RE = re.compile(
+    r"^(?:subi|sube|subir|aumenta|aumentar)\s+(?:el\s+)?brillo(?:\s+de la pantalla)?(?:\s+(?:en\s+)?(\d{1,2}))?$"
+)
+_BRIGHTNESS_DOWN_RE = re.compile(
+    r"^(?:baja|bajar|disminui|reduci)\s+(?:el\s+)?brillo(?:\s+de la pantalla)?(?:\s+(?:en\s+)?(\d{1,2}))?$"
+)
+_BRIGHTNESS_SET_RE = re.compile(
+    r"^(?:(?:pon|pone|poner|fija|fijar|deja|dejar)\s+(?:el\s+)?)?brillo(?:\s+de la pantalla)?\s+(?:al|en|a)\s+(\d{1,3})(?:\s*(?:%|por\s*ciento))?$"
+)
 _CALC_PREFIX = re.compile(
     r"^(?:cuanto es|calcula|calcular|resuelve|resultado de)\s+",
     re.IGNORECASE,
@@ -363,11 +375,35 @@ def _parse_media_command(normalized: str) -> tuple[str, int | None] | None:
     return None
 
 
+def _parse_brightness_command(normalized: str) -> tuple[str, int | None] | None:
+    if _BRIGHTNESS_GET_RE.match(normalized):
+        return ("get", None)
+
+    up_match = _BRIGHTNESS_UP_RE.match(normalized)
+    if up_match:
+        return ("up", int(up_match.group(1)) if up_match.group(1) else None)
+
+    down_match = _BRIGHTNESS_DOWN_RE.match(normalized)
+    if down_match:
+        return ("down", int(down_match.group(1)) if down_match.group(1) else None)
+
+    set_match = _BRIGHTNESS_SET_RE.match(normalized)
+    if set_match:
+        return ("set", int(set_match.group(1)))
+
+    return None
+
+
 class LocalFastPath(BaseFastPath):
     """Deterministic sub-millisecond handler for routed intents, exact patterns, and AST math."""
 
-    def __init__(self, media_handler: MediaHandler | None = None) -> None:
+    def __init__(
+        self,
+        media_handler: MediaHandler | None = None,
+        brightness_handler: MediaHandler | None = None,
+    ) -> None:
         self._media_handler = media_handler
+        self._brightness_handler = brightness_handler
 
     def _try_media(self, normalized: str) -> str | None:
         if self._media_handler is None:
@@ -377,6 +413,15 @@ class LocalFastPath(BaseFastPath):
             return None
         action, value = parsed
         return self._media_handler(action, value)
+
+    def _try_brightness(self, normalized: str) -> str | None:
+        if self._brightness_handler is None:
+            return None
+        parsed = _parse_brightness_command(normalized)
+        if parsed is None:
+            return None
+        action, value = parsed
+        return self._brightness_handler(action, value)
 
     def _try_handle_route(
         self,
@@ -439,7 +484,11 @@ class LocalFastPath(BaseFastPath):
         if _TEMP_PATTERNS.match(normalized):
             return _read_cpu_temp()
 
-        return self._try_media(normalized)
+        media_reply = self._try_media(normalized)
+        if media_reply is not None:
+            return media_reply
+
+        return self._try_brightness(normalized)
 
     def try_handle(
         self,

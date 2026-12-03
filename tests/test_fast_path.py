@@ -141,3 +141,23 @@ def test_fast_path_dispatches_media_commands_when_handler_configured() -> None:
     media_route = IntentRoute(intent="sys_media", confidence=0.91, is_confident=True)
     assert fast_path.try_handle("siguiente cancion", route=media_route) == "Media ok: next (None)"
     assert fast_path.try_handle("que es playerctl?", route=media_route) is None
+
+
+def test_fast_path_dispatches_brightness_commands_when_handler_configured() -> None:
+    calls: list[tuple[str, int | None]] = []
+
+    def fake_brightness(action: str, value: int | None) -> str:
+        calls.append((action, value))
+        return f"Brightness ok: {action} ({value})"
+
+    fast_path = LocalFastPath(brightness_handler=fake_brightness)
+    assert fast_path.try_handle("subí el brillo") == "Brightness ok: up (None)"
+    assert fast_path.try_handle("bajá el brillo 15") == "Brightness ok: down (15)"
+    assert fast_path.try_handle("poné el brillo al 70%") == "Brightness ok: set (70)"
+    assert fast_path.try_handle("brillo actual") == "Brightness ok: get (None)"
+    assert calls == [
+        ("up", None),
+        ("down", 15),
+        ("set", 70),
+        ("get", None),
+    ]

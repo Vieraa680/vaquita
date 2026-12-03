@@ -157,7 +157,7 @@ def test_create_agent_with_reminders_enabled(tmp_path: Path) -> None:
 def test_create_agent_with_file_tools_enabled() -> None:
     agent = create_agent(provider=MagicMock(), enable_file_tools=True)
     tool_names = [t.name for t in agent.tool_definitions]
-    assert {"read_file", "search_files"}.issubset(tool_names)
+    assert {"read_file", "search_files", "write_file", "edit_file"}.issubset(tool_names)
 
 
 def test_create_agent_with_media_tools_enabled() -> None:
@@ -184,6 +184,17 @@ def test_create_agent_with_desktop_tools_enabled() -> None:
     agent = create_agent(provider=MagicMock(), enable_desktop_tools=True)
     tool_names = [t.name for t in agent.tool_definitions]
     assert {"clipboard", "open_target", "brightness_control"}.issubset(tool_names)
+
+    mock_provider = MagicMock()
+    fast_agent = create_agent(
+        provider=mock_provider,
+        enable_fast_path=True,
+        enable_desktop_tools=True,
+    )
+    with patch("vaquita.tools.desktop.BrightnessControlTool.execute", return_value="Brightness set") as mock_bright:
+        assert fast_agent.run("poné el brillo al 50%") == "Brightness set"
+    mock_bright.assert_called_once_with(action="set", value=50)
+    mock_provider.generate.assert_not_called()
 
 
 def test_create_provider_with_fallback_env() -> None:
