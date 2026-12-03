@@ -49,10 +49,10 @@ cd vaquita
 # Create virtual environment and install dependencies with uv
 uv sync --all-extras
 
-# Or with standard pip
+# Or with standard pip (minimal install, or add [voice] for offline Vosk)
 python3 -m venv .venv
 source .venv/bin/activate
-pip install -e ".[dev]"
+pip install -e ".[dev,voice]"
 ```
 
 ---
@@ -77,10 +77,11 @@ VAQUITA_PROVIDER=groq
 GROQ_API_KEY=your_groq_api_key_here
 ```
 
-For local offline inference with `llama.cpp`:
+For local offline inference with `llama.cpp` (or as automatic fallback on rate limits / offline mode):
 
 ```dotenv
-VAQUITA_PROVIDER=llamacpp
+VAQUITA_PROVIDER=groq
+VAQUITA_FALLBACK_PROVIDER=llamacpp
 LLAMACPP_BASE_URL=http://127.0.0.1:8080/v1
 ```
 
@@ -125,6 +126,7 @@ vaquita ls -la /var/log
 - `--no-router`: Disables the local neural intent router.
 - `--no-memory`: Disables persistent profile and episodic memory.
 - `--serve`: Starts the local HTTP/SSE daemon (`--host`, `--port`) with background reminder notifications.
+- `--install-service`: Installs and enables the `systemd --user` daemon service (`~/.config/systemd/user/vaquita.service`).
 - `--no-daemon`: Bypasses a running local daemon and executes standalone.
 - `--voice`: Records microphone input for a single voice command (`--voice-duration`).
 - `--speak`: Speaks responses aloud using local offline TTS (`piper` or `espeak-ng`).
@@ -134,56 +136,43 @@ vaquita ls -la /var/log
 vaquita --provider llamacpp "estado de la ram"
 vaquita --teach sys_ram "como viene la memoria"
 vaquita --voice --speak
+vaquita --install-service
 vaquita -y "create a backup directory in /tmp/backup"
 ```
 
 ### Built-in Linux Tools
 
-- **Shell & Files**: guarded `bash`, streaming `read_file`, and pruned `search_files`.
+- **Shell & Files**: guarded `bash`, streaming `read_file`, pruned `search_files`, and atomic confirmation-guarded `write_file` / `edit_file`.
 - **Memory**: live `profile.json` facts (`remember_fact`) and SQLite FTS5 episodic memory (`save_episode`, `recall_memory`).
 - **Reminders**: SQLite-backed `set_reminder`, `list_reminders`, `cancel_reminder` (`+30s`, `+15m`, `+2h`, `+1d`, `HH:MM`, ISO) with background `notify-send` alerts in `--serve`.
-- **Desktop & Media**: `media_control` (`playerctl`, `wpctl`/`pactl` + deterministic fast-path), `clipboard` (`wl-clipboard`/`xclip`/`xsel`), `open_target` (`xdg-open`), and `brightness_control` (`brightnessctl`).
+- **Desktop & Media**: `media_control` (`playerctl`, `wpctl`/`pactl` + fast-path), `brightness_control` (`brightnessctl` + fast-path), `clipboard` (`wl-clipboard`/`xclip`/`xsel`), and `open_target` (`xdg-open`).
 
 ### Local HTTP/SSE Daemon (`--serve`)
 
-CORS is restricted to local origins (`localhost`, `127.0.0.1`, `tauri://localhost`, `http://tauri.localhost`, extensible via `VAQUITA_ALLOWED_ORIGINS`) and agent turns are serialized across concurrent requests.
+CORS is restricted to local origins (`localhost`, `127.0.0.1`, `tauri://localhost`, `http://tauri.localhost`, extensible via `VAQUITA_ALLOWED_ORIGINS`), conversation histories are isolated per `session_id` (e.g. `hud`, `cli`, `default`), and turns are serialized per session.
 
 Endpoints:
 - `GET /api/health` — daemon status, version, and active provider.
 - `GET /api/profile` — current profile facts and formatted context.
 - `GET /api/reminders?status=pending|done|cancelled|all` — stored reminders.
-- `POST /api/chat` and `POST /api/chat/stream` — chat and SSE streaming (`token`, `tool_call`, `done`, `error`).
+- `POST /api/chat` and `POST /api/chat/stream` — chat and SSE streaming (`token`, `tool_call`, `confirm_required`, `done`, `error`).
+- `POST /api/confirm` — resolves a pending `confirm_required` token (`approved: true|false`).
 - `POST /api/voice` — microphone/audio transcription and execution.
-- `POST /api/reset` — clears the active session history.
+- `POST /api/reset` — clears the target `session_id` history.
 - `POST /api/teach` — adds a training phrase to the local intent router.
 
-To run the daemon automatically on login with `systemd --user`, save `~/.config/systemd/user/vaquita.service`:
-
-```ini
-[Unit]
-Description=Vaquita Local Assistant Daemon
-After=graphical-session.target
-
-[Service]
-ExecStart=%h/.local/bin/vaquita --serve
-Restart=on-failure
-
-[Install]
-WantedBy=default.target
-```
-
-Then enable it:
+To install and enable the daemon automatically on login with `systemd --user`:
 
 ```bash
-systemctl --user enable --now vaquita.service
+vaquita --install-service
 ```
 
 ---
 
 ## Safety and Guardrails
 
-1. **Destructive Command Blocking**: Commands matching high-risk destructive patterns (including `sudo`/`env`-wrapped `rm -rf` on system/root/wildcard paths, raw `/dev/*` writes, `chmod -R 777 /`, `mkfs`, fork bombs, and `curl|wget ... | sh|bash`) are unconditionally blocked by `BashTool`.
-2. **Mutating Command Confirmation**: Non-destructive commands that alter system state require explicit interactive confirmation (`[y/N]`) unless `--yes` is specified; daemon and wake-word modes reject mutating commands cleanly without blocking on `stdin`.
+1. **Destructive Command Blocking**: Commands matching high-risk destructive patterns (including `sudo`/`env`-wrapped `rm -rf` on system/root/wildcard paths, raw `/dev/*` writes, `chmod -R 777 /`, `mkfs`, fork bombs, and `curl|wget ... | sh|bash`) are unconditionally blocked by `BashTool`, and protected system directories are blocked in `write_file`/`edit_file`.
+2. **Mutating Action Confirmation**: Mutating shell commands and file writes/edits require explicit confirmation (`[y/N]` in terminal, or interactive SSE `confirm_required` + `POST /api/confirm` in daemon/HUD) unless `--yes` is specified.
 3. **Subprocess Isolation**: Commands run inside isolated process groups (`start_new_session=True`), ensuring child processes and pipelines are terminated when timeouts expire.
 4. **Token Conservation**: Command outputs and file/clipboard reads exceeding thresholds are truncated to preserve context budget.
 
@@ -191,9 +180,10 @@ systemctl --user enable --now vaquita.service
 
 ## Testing and Verification
 
-Run the test suite and strict type checking:
+Run lint, tests, and strict type checking:
 
 ```bash
+uv run ruff check src tests
 uv run pytest
-uv run mypy src
+uv run mypy src tests
 ```
