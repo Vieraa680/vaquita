@@ -39,8 +39,11 @@ _MUTATING_PATTERNS = [
 ]
 
 
+_DEV_NULL_REDIRECT_RE = re.compile(r"(?:\d+|&)?>>?\s*/dev/null\b")
+
+
 def is_mutating_command(command: str) -> bool:
-    normalized = command.strip()
+    normalized = _DEV_NULL_REDIRECT_RE.sub("", command.strip())
     return any(re.search(p, normalized) for p in _MUTATING_PATTERNS)
 
 

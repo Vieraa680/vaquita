@@ -28,6 +28,19 @@ def _run_cmd(
     return proc.returncode, proc.stdout, proc.stderr.strip()
 
 
+def _run_clipboard_write(args: list[str], text: str, timeout: float = 5.0) -> int:
+    proc = subprocess.run(
+        args,
+        input=text,
+        text=True,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        timeout=timeout,
+        check=False,
+    )
+    return proc.returncode
+
+
 def _resolve_clipboard_command(action: str) -> list[str] | None:
     is_wayland = bool(os.getenv("WAYLAND_DISPLAY"))
     if action == "read":
@@ -99,11 +112,11 @@ class ClipboardTool(BaseTool):
                 return "Error: 'text' must not be empty when writing to clipboard."
             text = str(raw_text)
             try:
-                code, _, err = _run_cmd(cmd, input_text=text)
+                code = _run_clipboard_write(cmd, text)
             except subprocess.TimeoutExpired:
                 return "Error: clipboard write timed out."
             if code != 0:
-                return f"Error: {err or f'clipboard command exited with code {code}'}"
+                return f"Error: clipboard command exited with code {code}"
             return f"Copied {len(text)} characters to clipboard."
 
         try:

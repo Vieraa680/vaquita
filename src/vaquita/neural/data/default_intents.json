@@ -99,6 +99,14 @@
   {"text": "busca donde aparece esta funcion en el proyecto", "intent": "sys_files"},
   {"text": "abri y lee el archivo de configuracion", "intent": "sys_files"},
 
+  {"text": "copia este texto al portapapeles", "intent": "sys_desktop"},
+  {"text": "lee lo que tengo en el portapapeles", "intent": "sys_desktop"},
+  {"text": "abri esta pagina web en el navegador", "intent": "sys_desktop"},
+  {"text": "abri este enlace", "intent": "sys_desktop"},
+  {"text": "subi el brillo de la pantalla", "intent": "sys_desktop"},
+  {"text": "baja el brillo del monitor", "intent": "sys_desktop"},
+  {"text": "pon el brillo al cincuenta por ciento", "intent": "sys_desktop"},
+
   {"text": "hola vaquita como estas", "intent": "charla"},
   {"text": "buenos dias que tal todo", "intent": "charla"},
   {"text": "gracias por tu ayuda", "intent": "charla"},

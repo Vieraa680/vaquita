@@ -1,4 +1,5 @@
 from pathlib import Path
+import subprocess
 from subprocess import CompletedProcess
 from unittest.mock import patch
 
@@ -41,6 +42,8 @@ def test_clipboard_tool_wayland_x11_and_errors() -> None:
         assert "Copied 5 characters" in res
         assert mock_run.call_args.args[0] == ["wl-copy"]
         assert mock_run.call_args.kwargs["input"] == "hello"
+        assert mock_run.call_args.kwargs["stdout"] is subprocess.DEVNULL
+        assert mock_run.call_args.kwargs["stderr"] is subprocess.DEVNULL
 
     with (
         patch.dict("os.environ", {}, clear=True),

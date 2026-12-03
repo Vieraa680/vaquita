@@ -286,6 +286,7 @@ def create_fast_path(
 ) -> BaseFastPath:
     media_handler: Callable[[str, int | None], str] | None = None
     brightness_handler: Callable[[str, int | None], str] | None = None
+    clipboard_handler: Callable[[str, str | None], str] | None = None
     if enable_media_tools:
         media_tool = MediaControlTool()
 
@@ -295,14 +296,20 @@ def create_fast_path(
         media_handler = _handle_media
     if enable_desktop_tools:
         brightness_tool = BrightnessControlTool()
+        clipboard_tool = ClipboardTool()
 
         def _handle_brightness(action: str, value: int | None) -> str:
             return brightness_tool.execute(action=action, value=value)
 
+        def _handle_clipboard(action: str, text: str | None) -> str:
+            return clipboard_tool.execute(action=action, text=text)
+
         brightness_handler = _handle_brightness
+        clipboard_handler = _handle_clipboard
     return LocalFastPath(
         media_handler=media_handler,
         brightness_handler=brightness_handler,
+        clipboard_handler=clipboard_handler,
     )
 
 

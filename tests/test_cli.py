@@ -1,8 +1,10 @@
+from collections.abc import Iterator
 from unittest.mock import MagicMock, patch
 import pytest
 
 from vaquita.core.providers import ProviderAuthError, ProviderError, ToolCall
 from vaquita.core.router import IntentRoute
+from vaquita.interface import cli as cli_module
 from vaquita.interface.cli import (
     _confirm_command,
     _log_intent,
@@ -11,6 +13,34 @@ from vaquita.interface.cli import (
     load_configuration,
     main,
 )
+
+
+@pytest.fixture(autouse=True)
+def _isolate_default_daemon_port() -> Iterator[None]:
+    """Prevent standalone CLI unit tests from talking to a live daemon on port 8765."""
+    real_try = cli_module._try_daemon_stream
+
+    def guarded_try(
+        host: str,
+        port: int,
+        prompt: str,
+        requested_provider: str | None = None,
+        synthesizer: object = None,
+        auto_approve: bool = False,
+    ) -> int | None:
+        if port == 8765:
+            return None
+        return real_try(
+            host=host,
+            port=port,
+            prompt=prompt,
+            requested_provider=requested_provider,
+            synthesizer=synthesizer,  # type: ignore[arg-type]
+            auto_approve=auto_approve,
+        )
+
+    with patch("vaquita.interface.cli._try_daemon_stream", side_effect=guarded_try):
+        yield
 
 
 def test_log_tool_call(capsys: pytest.CaptureFixture[str]) -> None:

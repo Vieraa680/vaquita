@@ -523,3 +523,35 @@ def test_agent_refreshes_profile_context_dynamically_between_turns() -> None:
     assert all("editor: helix" not in (m.content or "") for m in agent.history)
 
 
+def test_agent_tool_selector_narrows_unknown_terminal_and_sys_desktop() -> None:
+    mock_provider = MagicMock()
+    mock_provider.generate.return_value = LLMResponse(text="Ok")
+    mock_router = MagicMock()
+    tools = [
+        NamedDummyTool("bash"),
+        NamedDummyTool("set_reminder"),
+        NamedDummyTool("media_control"),
+        NamedDummyTool("read_file"),
+        NamedDummyTool("clipboard"),
+        NamedDummyTool("open_target"),
+        NamedDummyTool("brightness_control"),
+        NamedDummyTool("remember_fact"),
+    ]
+    agent = VaquitaAgent(provider=mock_provider, tools=tools, router=mock_router)
+
+    # Unconfident route with clipboard cue sends only clipboard + bash (not all 8 tools)
+    mock_router.route.return_value = IntentRoute(intent="unknown", confidence=0.35, is_confident=False)
+    agent.run("copia esto al portapapeles")
+    assert [t.name for t in mock_provider.generate.call_args.kwargs["tools"]] == ["bash", "clipboard"]
+
+    # Terminal route without other domain cues sends only bash
+    mock_router.route.return_value = IntentRoute(intent="terminal", confidence=0.9, is_confident=True)
+    agent.run("mostra los procesos activos")
+    assert [t.name for t in mock_provider.generate.call_args.kwargs["tools"]] == ["bash"]
+
+    # sys_desktop route narrowed by clipboard cue sends only clipboard
+    mock_router.route.return_value = IntentRoute(intent="sys_desktop", confidence=0.9, is_confident=True)
+    agent.run("copia texto al portapapeles")
+    assert [t.name for t in mock_provider.generate.call_args.kwargs["tools"]] == ["clipboard"]
+
+

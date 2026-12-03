@@ -97,6 +97,8 @@ def test_is_mutating_command() -> None:
     assert not is_mutating_command("df -h")
     assert not is_mutating_command("free -m")
     assert not is_mutating_command("systemctl status nginx")
+    assert not is_mutating_command("which wl-copy xclip 2>/dev/null")
+    assert not is_mutating_command("echo ok >/dev/null")
     assert is_mutating_command("rm file.txt")
     assert is_mutating_command("kill -9 1234")
     assert is_mutating_command("systemctl restart nginx")

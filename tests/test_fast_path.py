@@ -161,3 +161,17 @@ def test_fast_path_dispatches_brightness_commands_when_handler_configured() -> N
         ("set", 70),
         ("get", None),
     ]
+
+
+def test_fast_path_dispatches_clipboard_read_when_handler_configured() -> None:
+    calls: list[tuple[str, str | None]] = []
+
+    def fake_clipboard(action: str, text: str | None) -> str:
+        calls.append((action, text))
+        return "vaquita 0.5.0 ok"
+
+    fast_path = LocalFastPath(clipboard_handler=fake_clipboard)
+    assert fast_path.try_handle("lee el portapapeles") == "vaquita 0.5.0 ok"
+    assert fast_path.try_handle("¿qué tengo copiado?") == "vaquita 0.5.0 ok"
+    assert fast_path.try_handle("copia hola al portapapeles") is None
+    assert calls == [("read", None), ("read", None)]

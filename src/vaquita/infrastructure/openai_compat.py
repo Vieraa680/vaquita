@@ -1,6 +1,7 @@
 from collections.abc import Callable
 import json
 import os
+import re
 import time
 from typing import Any
 
@@ -17,7 +18,8 @@ from vaquita.core.providers import (
 )
 
 _RETRYABLE_STATUS_CODES = frozenset({429, 502, 503, 504})
-_MAX_RETRY_AFTER_SECONDS = 5.0
+_MAX_RETRY_AFTER_SECONDS = 12.0
+_RETRY_AFTER_BODY_RE = re.compile(r"try again in\s+(\d+(?:\.\d+)?)\s*(ms|s)\b", re.IGNORECASE)
 
 
 def _parse_tool_calls(raw_calls: list[dict[str, Any]]) -> list[ToolCall]:
@@ -192,6 +194,14 @@ class OpenAICompatibleProvider(BaseLLMProvider):
                         return min(_MAX_RETRY_AFTER_SECONDS, parsed)
                 except ValueError:
                     pass
+            body_text = getattr(response, "text", None)
+            if isinstance(body_text, str):
+                match = _RETRY_AFTER_BODY_RE.search(body_text)
+                if match:
+                    amount = float(match.group(1))
+                    unit = match.group(2).lower()
+                    seconds = (amount / 1000.0) if unit == "ms" else amount
+                    return min(_MAX_RETRY_AFTER_SECONDS, seconds + 0.25)
         return float(self.retry_backoff_seconds * (2**attempt))
 
     def _post_with_retry(

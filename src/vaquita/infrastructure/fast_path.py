@@ -98,6 +98,9 @@ _BRIGHTNESS_DOWN_RE = re.compile(
 _BRIGHTNESS_SET_RE = re.compile(
     r"^(?:(?:pon|pone|poner|fija|fijar|deja|dejar)\s+(?:el\s+)?)?brillo(?:\s+de la pantalla)?\s+(?:al|en|a)\s+(\d{1,3})(?:\s*(?:%|por\s*ciento))?$"
 )
+_CLIPBOARD_READ_RE = re.compile(
+    r"^(?:(?:lee|leer|mostrame|muestrame|dime|decime|ver)\s+(?:lo que hay en |el )?portapapeles|que (?:hay|tengo) (?:en el portapapeles|copiado))$"
+)
 _CALC_PREFIX = re.compile(
     r"^(?:cuanto es|calcula|calcular|resuelve|resultado de)\s+",
     re.IGNORECASE,
@@ -394,6 +397,9 @@ def _parse_brightness_command(normalized: str) -> tuple[str, int | None] | None:
     return None
 
 
+ClipboardHandler = Callable[[str, str | None], str]
+
+
 class LocalFastPath(BaseFastPath):
     """Deterministic sub-millisecond handler for routed intents, exact patterns, and AST math."""
 
@@ -401,9 +407,11 @@ class LocalFastPath(BaseFastPath):
         self,
         media_handler: MediaHandler | None = None,
         brightness_handler: MediaHandler | None = None,
+        clipboard_handler: ClipboardHandler | None = None,
     ) -> None:
         self._media_handler = media_handler
         self._brightness_handler = brightness_handler
+        self._clipboard_handler = clipboard_handler
 
     def _try_media(self, normalized: str) -> str | None:
         if self._media_handler is None:
@@ -422,6 +430,13 @@ class LocalFastPath(BaseFastPath):
             return None
         action, value = parsed
         return self._brightness_handler(action, value)
+
+    def _try_clipboard(self, normalized: str) -> str | None:
+        if self._clipboard_handler is None:
+            return None
+        if _CLIPBOARD_READ_RE.match(normalized):
+            return self._clipboard_handler("read", None)
+        return None
 
     def _try_handle_route(
         self,
@@ -488,7 +503,11 @@ class LocalFastPath(BaseFastPath):
         if media_reply is not None:
             return media_reply
 
-        return self._try_brightness(normalized)
+        brightness_reply = self._try_brightness(normalized)
+        if brightness_reply is not None:
+            return brightness_reply
+
+        return self._try_clipboard(normalized)
 
     def try_handle(
         self,

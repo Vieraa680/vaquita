@@ -245,6 +245,32 @@ def test_provider_retries_on_429_and_503_with_backoff() -> None:
     assert sleeps == [0.5, 0.2]
 
 
+def test_provider_parses_retry_delay_from_groq_429_body() -> None:
+    sleeps: list[float] = []
+    provider = OpenAICompatibleProvider(
+        api_key="test_key",
+        max_retries=2,
+        retry_backoff_seconds=0.1,
+        sleep_fn=sleeps.append,
+    )
+
+    resp_429 = MagicMock(
+        status_code=429,
+        text='{"error":{"message":"Rate limit reached. Please try again in 5.25s."}}',
+        headers={},
+    )
+    resp_ok = MagicMock(status_code=200)
+    resp_ok.json.return_value = {
+        "choices": [{"message": {"role": "assistant", "content": "Ok after wait"}}]
+    }
+
+    with patch("requests.post", side_effect=[resp_429, resp_ok]):
+        result = provider.generate([Message(role="user", content="hola")])
+
+    assert result.text == "Ok after wait"
+    assert sleeps == [pytest.approx(5.5)]
+
+
 def test_provider_stream_retries_before_first_token() -> None:
     sleeps: list[float] = []
     provider = OpenAICompatibleProvider(
