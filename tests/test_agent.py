@@ -555,3 +555,38 @@ def test_agent_tool_selector_narrows_unknown_terminal_and_sys_desktop() -> None:
     assert [t.name for t in mock_provider.generate.call_args.kwargs["tools"]] == ["clipboard"]
 
 
+def test_agent_compacts_large_past_tool_outputs_on_next_turn() -> None:
+    class VerboseTool(BaseTool):
+        @property
+        def definition(self) -> ToolDefinition:
+            return ToolDefinition(name="verbose", description="verbose", parameters={"type": "object"})
+
+        def execute(self, **kwargs: object) -> str:
+            return "X" * 1000
+
+    mock_provider = MagicMock()
+    mock_provider.generate.side_effect = [
+        LLMResponse(tool_calls=[ToolCall(name="verbose", arguments={})]),
+        LLMResponse(text="Turno 1 ok"),
+        LLMResponse(text="Turno 2 ok"),
+    ]
+    agent = VaquitaAgent(
+        provider=mock_provider,
+        tools=[VerboseTool()],
+        max_old_tool_chars=120,
+    )
+    agent.run("ejecuta verbose")
+
+    # Within turn 1, second LLM call receives full 1000-char tool output
+    turn1_second_call_msgs = mock_provider.generate.call_args_list[1].args[0]
+    turn1_tool_msgs = [m for m in turn1_second_call_msgs if m.role == "tool"]
+    assert len(turn1_tool_msgs[0].content or "") == 1000
+
+    # On turn 2, past tool output is compacted
+    agent.run("siguiente pregunta")
+    turn2_msgs = mock_provider.generate.call_args_list[2].args[0]
+    turn2_tool_msgs = [m for m in turn2_msgs if m.role == "tool"]
+    assert "past tool output compacted" in (turn2_tool_msgs[0].content or "")
+    assert len(turn2_tool_msgs[0].content or "") < 200
+
+

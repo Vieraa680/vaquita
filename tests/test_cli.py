@@ -27,6 +27,7 @@ def _isolate_default_daemon_port() -> Iterator[None]:
         requested_provider: str | None = None,
         synthesizer: object = None,
         auto_approve: bool = False,
+        session_id: str | None = None,
     ) -> int | None:
         if port == 8765:
             return None
@@ -37,6 +38,7 @@ def _isolate_default_daemon_port() -> Iterator[None]:
             requested_provider=requested_provider,
             synthesizer=synthesizer,  # type: ignore[arg-type]
             auto_approve=auto_approve,
+            session_id=session_id,
         )
 
     with patch("vaquita.interface.cli._try_daemon_stream", side_effect=guarded_try):
@@ -456,3 +458,35 @@ def test_main_install_service_flag(capsys: pytest.CaptureFixture[str], tmp_path:
         err_code = main(["--install-service"])
     assert err_code == 1
     assert "no systemd" in capsys.readouterr().err
+
+
+def test_main_cli_oneshot_is_ephemeral_by_default_and_persists_with_session(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    from vaquita.core.agent import VaquitaAgent
+    from vaquita.core.providers import LLMResponse
+    from vaquita.interface.server import VaquitaServer
+
+    def make_agent() -> VaquitaAgent:
+        provider = MagicMock()
+        provider.generate.side_effect = lambda msgs, tools=None: LLMResponse(
+            text=f"turns={sum(1 for m in msgs if m.role == 'user')}"
+        )
+        return VaquitaAgent(provider=provider)
+
+    server = VaquitaServer(agent_factory=make_agent, port=0)
+    server.start_background()
+    try:
+        assert main(["--port", str(server.port), "uno"]) == 0
+        assert "turns=1" in capsys.readouterr().out
+
+        assert main(["--port", str(server.port), "dos"]) == 0
+        assert "turns=1" in capsys.readouterr().out
+
+        assert main(["--port", str(server.port), "--session", "dev", "tres"]) == 0
+        assert "turns=1" in capsys.readouterr().out
+
+        assert main(["--port", str(server.port), "--session", "dev", "cuatro"]) == 0
+        assert "turns=2" in capsys.readouterr().out
+    finally:
+        server.stop()

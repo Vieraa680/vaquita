@@ -171,6 +171,7 @@ def _try_daemon_stream(
     requested_provider: str | None = None,
     synthesizer: BaseSpeechSynthesizer | None = None,
     auto_approve: bool = False,
+    session_id: str | None = None,
 ) -> int | None:
     base_url = f"http://{host}:{port}"
     try:
@@ -192,9 +193,15 @@ def _try_daemon_stream(
     ):
         return None
 
+    stream_body: dict[str, object] = {"prompt": prompt}
+    if session_id:
+        stream_body["session_id"] = session_id
+    else:
+        stream_body["ephemeral"] = True
+
     req = urllib.request.Request(
         f"{base_url}/api/chat/stream",
-        data=json.dumps({"prompt": prompt, "session_id": "cli"}).encode("utf-8"),
+        data=json.dumps(stream_body).encode("utf-8"),
         headers={"Content-Type": "application/json"},
         method="POST",
     )
@@ -583,6 +590,12 @@ def main(argv: Sequence[str] | None = None) -> int:
         help="Bypass any running local Vaquita daemon and run standalone.",
     )
     parser.add_argument(
+        "--session",
+        type=str,
+        default=None,
+        help="Named daemon session ID to keep conversation history across CLI calls.",
+    )
+    parser.add_argument(
         "--teach",
         nargs=2,
         metavar=("INTENT", "TEXT"),
@@ -635,6 +648,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             requested_provider=args.provider,
             synthesizer=synthesizer,
             auto_approve=args.yes,
+            session_id=args.session,
         )
         if daemon_exit is not None:
             return daemon_exit

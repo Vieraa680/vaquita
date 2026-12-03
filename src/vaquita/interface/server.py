@@ -10,6 +10,7 @@ import json
 import os
 import re
 import threading
+import time
 from typing import Any
 import urllib.parse
 import uuid
@@ -150,9 +151,13 @@ class VaquitaHTTPServer(http.server.ThreadingHTTPServer):
         max_sessions: int = 16,
     ) -> None:
         super().__init__(server_address, request_handler_class)
+        self.started_version = get_package_version()
+        self.started_at = time.monotonic()
         self.agent_factory = agent_factory
         self.agent = agent_factory()
         self.agent_lock = threading.Lock()
+        self._ephemeral_agent: VaquitaAgent | None = None
+        self._ephemeral_lock = threading.Lock()
         self._sessions_lock = threading.Lock()
         self._max_sessions = max(1, max_sessions)
         self._sessions: OrderedDict[str, tuple[VaquitaAgent, threading.Lock]] = OrderedDict(
@@ -165,6 +170,12 @@ class VaquitaHTTPServer(http.server.ThreadingHTTPServer):
         self.allowed_origins = _parse_allowed_origins(allowed_origins)
         self.reminder_store = reminder_store
         self.confirmation_broker = confirmation_broker or ConfirmationBroker()
+
+    def get_ephemeral_session(self) -> tuple[VaquitaAgent, threading.Lock]:
+        with self._sessions_lock:
+            if self._ephemeral_agent is None:
+                self._ephemeral_agent = self.agent_factory()
+            return self._ephemeral_agent, self._ephemeral_lock
 
     def get_session(self, session_id: str) -> tuple[VaquitaAgent, threading.Lock]:
         key = _normalize_session_id(session_id)
@@ -246,7 +257,8 @@ class VaquitaRequestHandler(http.server.BaseHTTPRequestHandler):
         if parsed.path == "/api/health":
             payload: dict[str, Any] = {
                 "status": "ok",
-                "version": get_package_version(),
+                "version": self.server.started_version,
+                "uptime_seconds": round(max(0.0, time.monotonic() - self.server.started_at), 1),
             }
             if self.server.provider_name is not None:
                 payload["provider"] = self.server.provider_name
@@ -450,8 +462,12 @@ class VaquitaRequestHandler(http.server.BaseHTTPRequestHandler):
             )
             return
 
-        session_id = _normalize_session_id(body.get("session_id"))
-        agent, lock = self.server.get_session(session_id)
+        ephemeral = bool(body.get("ephemeral", False))
+        session_id = "ephemeral" if ephemeral else _normalize_session_id(body.get("session_id"))
+        if ephemeral:
+            agent, lock = self.server.get_ephemeral_session()
+        else:
+            agent, lock = self.server.get_session(session_id)
 
         self.send_response(HTTPStatus.OK)
         self.send_header("Content-Type", "text/event-stream; charset=utf-8")
@@ -476,6 +492,8 @@ class VaquitaRequestHandler(http.server.BaseHTTPRequestHandler):
 
         try:
             with lock, self.server.confirmation_broker.bind_emitter(on_confirm_request):
+                if ephemeral:
+                    agent.reset()
                 listener_ctx = (
                     agent.tool_listener(on_tool_call)
                     if hasattr(agent, "tool_listener")
@@ -484,6 +502,8 @@ class VaquitaRequestHandler(http.server.BaseHTTPRequestHandler):
                 with listener_ctx:
                     response_text = agent.run_stream(prompt, on_token=on_token)
                 route = agent.last_route
+                if ephemeral:
+                    agent.reset()
             intent_data = {
                 "label": route.intent if route else "unknown",
                 "confidence": route.confidence if route else 0.0,
@@ -510,13 +530,21 @@ class VaquitaRequestHandler(http.server.BaseHTTPRequestHandler):
             )
             return
 
-        session_id = _normalize_session_id(body.get("session_id"))
-        agent, lock = self.server.get_session(session_id)
+        ephemeral = bool(body.get("ephemeral", False))
+        session_id = "ephemeral" if ephemeral else _normalize_session_id(body.get("session_id"))
+        if ephemeral:
+            agent, lock = self.server.get_ephemeral_session()
+        else:
+            agent, lock = self.server.get_session(session_id)
 
         try:
             with lock:
+                if ephemeral:
+                    agent.reset()
                 response_text = agent.run(prompt)
                 route = agent.last_route
+                if ephemeral:
+                    agent.reset()
             intent_data = {
                 "label": route.intent if route else "unknown",
                 "confidence": route.confidence if route else 0.0,

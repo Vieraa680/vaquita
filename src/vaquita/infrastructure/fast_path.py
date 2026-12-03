@@ -101,6 +101,14 @@ _BRIGHTNESS_SET_RE = re.compile(
 _CLIPBOARD_READ_RE = re.compile(
     r"^(?:(?:lee|leer|mostrame|muestrame|dime|decime|ver)\s+(?:lo que hay en |el )?portapapeles|que (?:hay|tengo) (?:en el portapapeles|copiado))$"
 )
+_CLIPBOARD_WRITE_QUOTED_RE = re.compile(
+    r"^(?:copi[aá]|copiar|pon[eé]?|poner|guard[aá]|guardar)\s+(?:el\s+texto\s+)?(['\"])(.+?)\1\s+(?:al|en\s+el)\s+portapapeles[.!?]?$",
+    re.IGNORECASE | re.DOTALL,
+)
+_CLIPBOARD_WRITE_COLON_RE = re.compile(
+    r"^(?:copi[aá]|copiar)\s+(?:al|en\s+el)\s+portapapeles\s*:\s*(.+)$",
+    re.IGNORECASE | re.DOTALL,
+)
 _CALC_PREFIX = re.compile(
     r"^(?:cuanto es|calcula|calcular|resuelve|resultado de)\s+",
     re.IGNORECASE,
@@ -438,6 +446,20 @@ class LocalFastPath(BaseFastPath):
             return self._clipboard_handler("read", None)
         return None
 
+    def _try_clipboard_write(self, raw_input: str) -> str | None:
+        if self._clipboard_handler is None:
+            return None
+        stripped = raw_input.strip()
+        quoted_match = _CLIPBOARD_WRITE_QUOTED_RE.match(stripped)
+        if quoted_match:
+            return self._clipboard_handler("write", quoted_match.group(2))
+        colon_match = _CLIPBOARD_WRITE_COLON_RE.match(stripped)
+        if colon_match:
+            text = colon_match.group(1).strip()
+            if text:
+                return self._clipboard_handler("write", text)
+        return None
+
     def _try_handle_route(
         self,
         normalized: str,
@@ -520,6 +542,10 @@ class LocalFastPath(BaseFastPath):
 
         if prep.normalized in _GREETING_RESPONSES:
             return _GREETING_RESPONSES[prep.normalized]
+
+        clipboard_write = self._try_clipboard_write(user_input)
+        if clipboard_write is not None:
+            return clipboard_write
 
         routed = self._try_handle_route(prep.normalized, route)
         if routed is not None:

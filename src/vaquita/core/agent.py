@@ -287,6 +287,7 @@ class VaquitaAgent:
         system_prompt: str = DEFAULT_SYSTEM_PROMPT,
         max_iterations: int = 5,
         max_history_messages: int = 20,
+        max_old_tool_chars: int = 400,
         on_tool_execute: Callable[[ToolCall], None] | None = None,
         router: BaseIntentRouter | None = None,
         on_intent: Callable[[IntentRoute], None] | None = None,
@@ -302,6 +303,7 @@ class VaquitaAgent:
         self._system_prompt = system_prompt
         self._max_iterations = max_iterations
         self._max_history_messages = max_history_messages
+        self._max_old_tool_chars = max(80, max_old_tool_chars)
         self._on_tool_execute = on_tool_execute
         self._router = router
         self._on_intent = on_intent
@@ -446,6 +448,27 @@ class VaquitaAgent:
                 insert_idx += 1
         return messages
 
+    def _compact_past_tool_messages(self) -> None:
+        compacted: list[Message] = []
+        for msg in self._history:
+            if (
+                msg.role == "tool"
+                and msg.content
+                and len(msg.content) > self._max_old_tool_chars
+            ):
+                compacted.append(
+                    Message(
+                        role=msg.role,
+                        name=msg.name,
+                        content=msg.content[: self._max_old_tool_chars]
+                        + "\n[... past tool output compacted ...]",
+                        tool_call_id=msg.tool_call_id,
+                    )
+                )
+            else:
+                compacted.append(msg)
+        self._history = compacted
+
     def run_stream(
         self,
         user_input: str,
@@ -454,6 +477,7 @@ class VaquitaAgent:
         prep = preprocess_query(user_input)
         self._last_route = self._resolve_route(user_input, prep)
 
+        self._compact_past_tool_messages()
         self._history.append(Message(role="user", content=user_input))
 
         if self._fast_path is not None:

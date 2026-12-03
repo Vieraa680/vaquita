@@ -51,6 +51,8 @@ def test_server_health_and_options_endpoints() -> None:
         assert status == 200
         assert body["status"] == "ok"
         assert body["version"] == get_package_version()
+        assert isinstance(body["uptime_seconds"], (int, float))
+        assert body["uptime_seconds"] >= 0.0
 
         # OPTIONS /api/chat (allowed local origin CORS preflight)
         req = urllib.request.Request(
@@ -489,5 +491,47 @@ def test_server_sse_interactive_confirmation_approve_and_reject() -> None:
             data={"token": "expired_token", "approved": True},
         )
         assert status_missing == 404
+    finally:
+        server.stop()
+
+
+def test_server_ephemeral_chat_does_not_accumulate_history() -> None:
+    def make_agent() -> VaquitaAgent:
+        provider = MagicMock()
+        provider.generate.side_effect = lambda msgs, tools=None: LLMResponse(
+            text=f"turns={sum(1 for m in msgs if m.role == 'user')}"
+        )
+        return VaquitaAgent(provider=provider)
+
+    server = VaquitaServer(agent_factory=make_agent, port=0)
+    server.start_background()
+    try:
+        base_url = f"http://127.0.0.1:{server.port}"
+        _, r1 = _request_json(
+            f"{base_url}/api/chat",
+            method="POST",
+            data={"prompt": "first", "ephemeral": True},
+        )
+        _, r2 = _request_json(
+            f"{base_url}/api/chat",
+            method="POST",
+            data={"prompt": "second", "ephemeral": True},
+        )
+        assert r1["response"] == "turns=1"
+        assert r2["response"] == "turns=1"
+    finally:
+        server.stop()
+
+
+def test_server_health_caches_started_version() -> None:
+    mock_agent = MagicMock(spec=VaquitaAgent)
+    with patch("vaquita.interface.server.get_package_version", return_value="0.5.1-boot"):
+        server = VaquitaServer(agent_factory=lambda: mock_agent, port=0)
+        server.start_background()
+    try:
+        with patch("vaquita.interface.server.get_package_version", return_value="9.9.9-disk"):
+            status, body = _request_json(f"http://127.0.0.1:{server.port}/api/health")
+        assert status == 200
+        assert body["version"] == "0.5.1-boot"
     finally:
         server.stop()

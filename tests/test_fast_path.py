@@ -168,10 +168,19 @@ def test_fast_path_dispatches_clipboard_read_when_handler_configured() -> None:
 
     def fake_clipboard(action: str, text: str | None) -> str:
         calls.append((action, text))
-        return "vaquita 0.5.0 ok"
+        return "vaquita 0.5.0 ok" if action == "read" else f"Copied {len(text or '')} chars"
 
     fast_path = LocalFastPath(clipboard_handler=fake_clipboard)
     assert fast_path.try_handle("lee el portapapeles") == "vaquita 0.5.0 ok"
     assert fast_path.try_handle("¿qué tengo copiado?") == "vaquita 0.5.0 ok"
+    assert fast_path.try_handle("copia el texto 'vaquita 0.5.1 ok' al portapapeles") == "Copied 16 chars"
+    assert fast_path.try_handle('copiar "Hola Mundo!" en el portapapeles') == "Copied 11 chars"
+    assert fast_path.try_handle("copia al portapapeles: https://example.com/a?b=1") == "Copied 25 chars"
     assert fast_path.try_handle("copia hola al portapapeles") is None
-    assert calls == [("read", None), ("read", None)]
+    assert calls == [
+        ("read", None),
+        ("read", None),
+        ("write", "vaquita 0.5.1 ok"),
+        ("write", "Hola Mundo!"),
+        ("write", "https://example.com/a?b=1"),
+    ]
