@@ -127,6 +127,7 @@ vaquita ls -la /var/log
 - `--no-memory`: Disables persistent profile and episodic memory.
 - `--serve`: Starts the local HTTP/SSE daemon (`--host`, `--port`) with background reminder notifications.
 - `--install-service`: Installs and enables the `systemd --user` daemon service (`~/.config/systemd/user/vaquita.service`).
+- `--session NAME`: Reuses a named daemon session across one-shot CLI calls (by default one-shots run ephemerally with clean history).
 - `--no-daemon`: Bypasses a running local daemon and executes standalone.
 - `--voice`: Records microphone input for a single voice command (`--voice-duration`).
 - `--speak`: Speaks responses aloud using local offline TTS (`piper` or `espeak-ng`).
@@ -145,14 +146,14 @@ vaquita -y "create a backup directory in /tmp/backup"
 - **Shell & Files**: guarded `bash`, streaming `read_file`, pruned `search_files`, and atomic confirmation-guarded `write_file` / `edit_file`.
 - **Memory**: live `profile.json` facts (`remember_fact`) and SQLite FTS5 episodic memory (`save_episode`, `recall_memory`).
 - **Reminders**: SQLite-backed `set_reminder`, `list_reminders`, `cancel_reminder` (`+30s`, `+15m`, `+2h`, `+1d`, `HH:MM`, ISO) with background `notify-send` alerts in `--serve`.
-- **Desktop & Media**: `media_control` (`playerctl`, `wpctl`/`pactl` + fast-path), `brightness_control` (`brightnessctl` + fast-path), `clipboard` (`wl-clipboard`/`xclip`/`xsel`), and `open_target` (`xdg-open`).
+- **Desktop & Media**: `media_control` (`playerctl`, `wpctl`/`pactl` + fast-path), `brightness_control` (`brightnessctl` + fast-path), `clipboard` (`wl-clipboard`/`xclip`/`xsel` + read/write fast-path), and `open_target` (`xdg-open`).
 
 ### Local HTTP/SSE Daemon (`--serve`)
 
-CORS is restricted to local origins (`localhost`, `127.0.0.1`, `tauri://localhost`, `http://tauri.localhost`, extensible via `VAQUITA_ALLOWED_ORIGINS`), conversation histories are isolated per `session_id` (e.g. `hud`, `cli`, `default`), and turns are serialized per session.
+CORS is restricted to local origins (`localhost`, `127.0.0.1`, `tauri://localhost`, `http://tauri.localhost`, extensible via `VAQUITA_ALLOWED_ORIGINS`), conversation histories are isolated per `session_id` (e.g. `hud`, `default`, or `--session <name>`), and turns are serialized per session.
 
 Endpoints:
-- `GET /api/health` — daemon status, version, and active provider.
+- `GET /api/health` — daemon status, startup version, uptime, and active provider.
 - `GET /api/profile` — current profile facts and formatted context.
 - `GET /api/reminders?status=pending|done|cancelled|all` — stored reminders.
 - `POST /api/chat` and `POST /api/chat/stream` — chat and SSE streaming (`token`, `tool_call`, `confirm_required`, `done`, `error`).

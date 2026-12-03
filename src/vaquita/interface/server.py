@@ -40,7 +40,7 @@ def get_package_version() -> str:
     try:
         return importlib.metadata.version("vaquita")
     except importlib.metadata.PackageNotFoundError:
-        return "0.5.1"
+        return "0.5.2"
 
 
 def _parse_allowed_origins(allowed_origins: Sequence[str] | None = None) -> frozenset[str]:
