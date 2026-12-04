@@ -19,6 +19,7 @@ let isRecording = false;
 let isSubmitting = false;
 let activeStreamController = null;
 let pendingConfirmResolver = null;
+let pendingConfirmToken = null;
 let pendingConfirmTimer = null;
 
 const hudTurns = [];
@@ -99,7 +100,11 @@ async function invokeTauri(command, args = {}) {
 
   if (command === "hide_window") {
     try {
-      await fetch("http://127.0.0.1:8766/hide", { method: "POST", mode: "no-cors" });
+      const headers = {};
+      if (daemonToken) {
+        headers["Authorization"] = `Bearer ${daemonToken}`;
+      }
+      await fetch("http://127.0.0.1:8766/hide", { method: "POST", headers });
     } catch (_) {
       // Ignore if IPC listener is not active
     }
@@ -132,7 +137,7 @@ async function hideResultsPanel() {
 }
 
 async function closeWindow() {
-  clearPendingConfirmation();
+  await cancelPendingConfirmation();
   if (activeStreamController) {
     activeStreamController.abort();
   }
@@ -251,9 +256,18 @@ async function sendConfirmation(token, approved) {
 
 function clearPendingConfirmation() {
   pendingConfirmResolver = null;
+  pendingConfirmToken = null;
   if (pendingConfirmTimer !== null) {
     clearInterval(pendingConfirmTimer);
     pendingConfirmTimer = null;
+  }
+}
+
+async function cancelPendingConfirmation() {
+  const token = pendingConfirmToken;
+  clearPendingConfirmation();
+  if (token) {
+    await sendConfirmation(token, false).catch(() => {});
   }
 }
 
@@ -261,6 +275,7 @@ function renderConfirmationPrompt(payload, currentQuery) {
   clearPendingConfirmation();
   const token = payload.token || "";
   const command = payload.command || "";
+  pendingConfirmToken = token || null;
   let remaining = Math.max(1, Math.ceil(Number(payload.timeout) || 30));
   footerMeta.textContent = `confirmación requerida (${remaining}s)`;
 
@@ -462,7 +477,7 @@ async function handleSubmit() {
 }
 
 async function handleReset() {
-  clearPendingConfirmation();
+  await cancelPendingConfirmation();
   if (activeStreamController) {
     activeStreamController.abort();
   }
@@ -541,9 +556,14 @@ async function hydrateHudHistory() {
       if (msg.role === "user") {
         pendingUser = msg.content || "";
         pushPromptHistory(pendingUser);
-      } else if ((msg.role === "model" || msg.role === "assistant") && pendingUser !== null) {
-        hudTurns.push({ prompt: pendingUser, html: formatMessage(msg.content || "") });
-        pendingUser = null;
+      } else if (msg.role === "model" || msg.role === "assistant") {
+        const html = formatMessage(msg.content || "");
+        if (pendingUser !== null) {
+          hudTurns.push({ prompt: pendingUser, html });
+          pendingUser = null;
+        } else if (hudTurns.length > 0 && html) {
+          hudTurns[hudTurns.length - 1].html += `<br><br>${html}`;
+        }
       }
     }
     if (hudTurns.length > 0) {

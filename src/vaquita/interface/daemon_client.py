@@ -1,5 +1,6 @@
 from collections.abc import Callable
 import json
+import os
 from pathlib import Path
 import shutil
 import subprocess
@@ -21,10 +22,16 @@ def maybe_speak(text: str, synthesizer: BaseSpeechSynthesizer | None) -> None:
 
 
 def trigger_hud(action: str = "toggle") -> bool:
+    ipc_base = os.getenv("VAQUITA_HUD_IPC_URL", "http://127.0.0.1:8766").rstrip("/")
+    headers: dict[str, str] = {}
+    auth_token = read_daemon_token()
+    if auth_token:
+        headers["Authorization"] = f"Bearer {auth_token}"
     try:
         req = urllib.request.Request(
-            f"http://127.0.0.1:8766/{action}",
+            f"{ipc_base}/{action}",
             data=action.encode("utf-8"),
+            headers=headers,
             method="POST",
         )
         with urllib.request.urlopen(req, timeout=0.8):
