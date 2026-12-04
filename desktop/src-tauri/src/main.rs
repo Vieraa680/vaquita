@@ -1,14 +1,54 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+use std::path::PathBuf;
+
 use serde::{Deserialize, Serialize};
-use tauri::{LogicalSize, Manager, Size};
+use tauri::{LogicalSize, Manager, Size, State};
 use tauri_plugin_global_shortcut::{GlobalShortcutExt, ShortcutState};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 
+struct AppState {
+    client: reqwest::Client,
+    daemon_url: String,
+}
+
+#[derive(Serialize)]
+struct DaemonConfig {
+    base_url: String,
+    token: Option<String>,
+}
+
+fn read_daemon_token() -> Option<String> {
+    if let Ok(env_token) = std::env::var("VAQUITA_DAEMON_TOKEN") {
+        let trimmed = env_token.trim();
+        if !trimmed.is_empty() {
+            return Some(trimmed.to_string());
+        }
+    }
+    let home = std::env::var_os("HOME")?;
+    let token_path = PathBuf::from(home).join(".config/vaquita/daemon.token");
+    let content = std::fs::read_to_string(token_path).ok()?;
+    let trimmed = content.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.to_string())
+    }
+}
+
+#[tauri::command]
+fn get_daemon_config(state: State<'_, AppState>) -> DaemonConfig {
+    DaemonConfig {
+        base_url: state.daemon_url.clone(),
+        token: read_daemon_token(),
+    }
+}
+
 #[derive(Serialize)]
 struct ChatRequest {
     prompt: String,
+    session_id: String,
 }
 
 #[derive(Deserialize, Serialize, Debug, Clone)]
@@ -28,6 +68,7 @@ struct ChatResponse {
 #[derive(Serialize)]
 struct VoiceRequest {
     record_seconds: f64,
+    session_id: String,
 }
 
 #[derive(Deserialize, Serialize, Debug, Clone)]
@@ -39,16 +80,28 @@ struct VoiceResponse {
 }
 
 #[tauri::command]
-async fn send_query(prompt: String) -> Result<ChatResponse, String> {
-    let client = reqwest::Client::new();
-    let body = ChatRequest { prompt };
+async fn send_query(
+    state: State<'_, AppState>,
+    prompt: String,
+    session_id: Option<String>,
+) -> Result<ChatResponse, String> {
+    let body = ChatRequest {
+        prompt,
+        session_id: session_id.unwrap_or_else(|| "hud".to_string()),
+    };
 
-    let resp = client
-        .post("http://127.0.0.1:8765/api/chat")
-        .json(&body)
+    let mut req = state
+        .client
+        .post(format!("{}/api/chat", state.daemon_url))
+        .json(&body);
+    if let Some(token) = read_daemon_token() {
+        req = req.bearer_auth(token);
+    }
+
+    let resp = req
         .send()
         .await
-        .map_err(|e| format!("Cannot reach Vaquita daemon at 127.0.0.1:8765: {e}"))?;
+        .map_err(|e| format!("Cannot reach Vaquita daemon at {}: {e}", state.daemon_url))?;
 
     let result = resp
         .json::<ChatResponse>()
@@ -59,18 +112,28 @@ async fn send_query(prompt: String) -> Result<ChatResponse, String> {
 }
 
 #[tauri::command]
-async fn record_voice(seconds: Option<f64>) -> Result<VoiceResponse, String> {
-    let client = reqwest::Client::new();
+async fn record_voice(
+    state: State<'_, AppState>,
+    seconds: Option<f64>,
+    session_id: Option<String>,
+) -> Result<VoiceResponse, String> {
     let body = VoiceRequest {
         record_seconds: seconds.unwrap_or(4.0),
+        session_id: session_id.unwrap_or_else(|| "hud".to_string()),
     };
 
-    let resp = client
-        .post("http://127.0.0.1:8765/api/voice")
-        .json(&body)
+    let mut req = state
+        .client
+        .post(format!("{}/api/voice", state.daemon_url))
+        .json(&body);
+    if let Some(token) = read_daemon_token() {
+        req = req.bearer_auth(token);
+    }
+
+    let resp = req
         .send()
         .await
-        .map_err(|e| format!("Cannot reach Vaquita daemon at 127.0.0.1:8765: {e}"))?;
+        .map_err(|e| format!("Cannot reach Vaquita daemon at {}: {e}", state.daemon_url))?;
 
     let result = resp
         .json::<VoiceResponse>()
@@ -122,7 +185,16 @@ fn toggle_hud(app: &tauri::AppHandle) {
 }
 
 fn main() {
+    let daemon_url = std::env::var("VAQUITA_DAEMON_URL")
+        .unwrap_or_else(|_| "http://127.0.0.1:8765".to_string())
+        .trim_end_matches('/')
+        .to_string();
+
     tauri::Builder::default()
+        .manage(AppState {
+            client: reqwest::Client::new(),
+            daemon_url,
+        })
         .plugin(tauri_plugin_global_shortcut::Builder::new().build())
         .setup(|app| {
             let handle = app.handle().clone();
@@ -160,6 +232,7 @@ fn main() {
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
+            get_daemon_config,
             send_query,
             record_voice,
             hide_window,

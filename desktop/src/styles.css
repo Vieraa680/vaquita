@@ -208,6 +208,63 @@ body {
   padding: 0;
 }
 
+.turn-item + .turn-item {
+  margin-top: 14px;
+  padding-top: 12px;
+  border-top: 1px solid var(--border-subtle);
+}
+
+.turn-user {
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--text-secondary);
+  margin-bottom: 6px;
+}
+
+.turn-assistant {
+  color: #e4e4e7;
+}
+
+.code-block {
+  position: relative;
+}
+
+.copy-code-btn {
+  position: absolute;
+  top: 8px;
+  right: 8px;
+  padding: 2px 8px;
+  font-size: 11px;
+  font-family: inherit;
+  border-radius: 5px;
+  border: 1px solid var(--border);
+  background: rgba(32, 32, 37, 0.9);
+  color: var(--text-secondary);
+  cursor: pointer;
+  transition: color 0.15s ease, background-color 0.15s ease;
+}
+
+.copy-code-btn:hover {
+  color: var(--text-primary);
+  background: rgba(52, 52, 60, 0.95);
+}
+
+.confirm-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  margin-bottom: 8px;
+}
+
+.confirm-header .confirm-title {
+  margin-bottom: 0;
+}
+
+.confirm-countdown {
+  font-size: 11px;
+  color: var(--text-muted);
+}
+
 .results-body ul {
   padding-left: 18px;
   margin: 8px 0;

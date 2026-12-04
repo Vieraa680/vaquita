@@ -9,11 +9,44 @@ const responseContent = document.getElementById("responseContent");
 const footerMeta = document.getElementById("footerMeta");
 
 const COMPACT_HEIGHT = 68;
-const EXPANDED_HEIGHT = 420;
+const EXPANDED_HEIGHT = 440;
 const HUD_SESSION_ID = "hud";
-const DAEMON_BASE_URL = "http://127.0.0.1:8765";
+const MAX_PROMPT_HISTORY = 50;
 
+let daemonBaseUrl = "http://127.0.0.1:8765";
+let daemonToken = null;
 let isRecording = false;
+let isSubmitting = false;
+let activeStreamController = null;
+let pendingConfirmResolver = null;
+let pendingConfirmTimer = null;
+
+const hudTurns = [];
+const promptHistory = [];
+let promptHistoryIndex = -1;
+let promptDraft = "";
+
+async function ensureDaemonConfig() {
+  try {
+    const cfg = await invokeTauri("get_daemon_config");
+    if (cfg && cfg.base_url) {
+      daemonBaseUrl = cfg.base_url;
+    }
+    if (cfg && cfg.token) {
+      daemonToken = cfg.token;
+    }
+  } catch (_) {
+    // Running outside Tauri or older backend
+  }
+}
+
+function buildDaemonHeaders(extra = {}) {
+  const headers = { "Content-Type": "application/json", ...extra };
+  if (daemonToken) {
+    headers["Authorization"] = `Bearer ${daemonToken}`;
+  }
+  return headers;
+}
 
 function setLoading(loading) {
   if (loading) {
@@ -36,10 +69,14 @@ async function invokeTauri(command, args = {}) {
     return await window.__TAURI__.invoke(command, args);
   }
 
+  if (command === "get_daemon_config") {
+    return { base_url: daemonBaseUrl, token: daemonToken };
+  }
+
   if (command === "send_query") {
-    const res = await fetch(`${DAEMON_BASE_URL}/api/chat`, {
+    const res = await fetch(`${daemonBaseUrl}/api/chat`, {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      headers: buildDaemonHeaders(),
       body: JSON.stringify({ prompt: args.prompt, session_id: HUD_SESSION_ID }),
     });
     if (!res.ok) {
@@ -49,9 +86,9 @@ async function invokeTauri(command, args = {}) {
   }
 
   if (command === "record_voice") {
-    const res = await fetch(`${DAEMON_BASE_URL}/api/voice`, {
+    const res = await fetch(`${daemonBaseUrl}/api/voice`, {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      headers: buildDaemonHeaders(),
       body: JSON.stringify({ record_seconds: args.seconds || 4.0, session_id: HUD_SESSION_ID }),
     });
     if (!res.ok) {
@@ -95,6 +132,10 @@ async function hideResultsPanel() {
 }
 
 async function closeWindow() {
+  clearPendingConfirmation();
+  if (activeStreamController) {
+    activeStreamController.abort();
+  }
   await hideResultsPanel();
   promptInput.value = "";
   await invokeTauri("hide_window").catch(() => {});
@@ -109,88 +150,183 @@ function escapeHtml(text) {
 function formatMessage(text) {
   if (!text) return "";
 
-  if (text.includes("429") || text.includes("OTPM") || text.includes("Request too large")) {
+  let html = escapeHtml(text);
+
+  const codeBlocks = [];
+  html = html.replace(/```([\w-]*)\n([\s\S]*?)```/g, (_match, _lang, code) => {
+    const idx = codeBlocks.length;
+    const trimmed = code.trim();
+    codeBlocks.push(
+      `<div class="code-block"><button type="button" class="copy-code-btn">Copiar</button><pre><code>${trimmed}</code></pre></div>`
+    );
+    return `@@CODEBLOCK_${idx}@@`;
+  });
+
+  const inlineCodes = [];
+  html = html.replace(/`([^`]+)`/g, (_match, code) => {
+    const idx = inlineCodes.length;
+    inlineCodes.push(`<code>${code}</code>`);
+    return `@@INLINECODE_${idx}@@`;
+  });
+
+  html = html.replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>");
+  html = html.replace(/^\s*[-*]\s+(.+)$/gm, "<li>$1</li>");
+  html = html.replace(/(?:<li>[^\n]*<\/li>\n?)+/g, (block) => {
+    return `<ul>${block.replace(/\n/g, "")}</ul>`;
+  });
+  html = html.replace(/\n\n+/g, "<br><br>");
+  html = html.replace(/\n/g, "<br>");
+
+  html = html.replace(/@@INLINECODE_(\d+)@@/g, (_m, idx) => inlineCodes[Number(idx)] || "");
+  html = html.replace(/@@CODEBLOCK_(\d+)@@/g, (_m, idx) => codeBlocks[Number(idx)] || "");
+
+  return html;
+}
+
+function formatError(msg) {
+  const text = String(msg || "");
+  if (text.includes("(429)") || text.includes("OTPM") || text.includes("Request too large")) {
     return `
       <div class="error-notice">
         Límite de tokens alcanzado en el proveedor actual. Probá con una consulta más breve o cambiá el modelo/proveedor en <code>.env</code>.
       </div>
     `;
   }
-
-  let html = escapeHtml(text);
-
-  html = html.replace(/```([\w]*)\n([\s\S]*?)```/g, (_match, _lang, code) => {
-    return `<pre><code>${code.trim()}</code></pre>`;
-  });
-  html = html.replace(/`([^`]+)`/g, "<code>$1</code>");
-  html = html.replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>");
-  html = html.replace(/^\s*[-*]\s+(.+)$/gm, "<li>$1</li>");
-  html = html.replace(/(<li>[\s\S]*?<\/li>)/g, "<ul>$1</ul>");
-  html = html.replace(/\n\n+/g, "<br><br>");
-  html = html.replace(/\n/g, "<br>");
-
-  return html;
+  return `<div class="error-notice">${escapeHtml(text)}</div>`;
 }
 
-function formatError(msg) {
-  return `<div class="error-notice">${escapeHtml(msg)}</div>`;
+function renderTurns(activeNodeHtml = "") {
+  const chunks = hudTurns.map(
+    (turn) => `
+      <article class="turn-item">
+        <div class="turn-user">${escapeHtml(turn.prompt)}</div>
+        <div class="turn-assistant">${turn.html}</div>
+      </article>
+    `
+  );
+  if (activeNodeHtml) {
+    chunks.push(activeNodeHtml);
+  }
+  responseContent.innerHTML = chunks.join("");
+  responseContent.scrollTop = responseContent.scrollHeight;
 }
 
-function updateFooter(intent) {
+function updateFooter(intent, latencyMs = 0, usage = null) {
   const time = new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+  const parts = [];
   if (intent && intent.label && intent.label !== "unknown") {
     const conf = Math.round((intent.confidence || 0) * 100);
-    footerMeta.textContent = `${intent.label} · ${conf}% · ${time}`;
-  } else {
-    footerMeta.textContent = time;
+    parts.push(`${intent.label} · ${conf}%`);
   }
+  if (typeof latencyMs === "number" && latencyMs > 0) {
+    parts.push(latencyMs >= 1000 ? `${(latencyMs / 1000).toFixed(1)}s` : `${Math.round(latencyMs)}ms`);
+  }
+  if (usage && typeof usage.total_tokens === "number" && usage.total_tokens > 0) {
+    parts.push(`${usage.total_tokens} tok`);
+  }
+  parts.push(time);
+  footerMeta.textContent = parts.join(" · ");
+}
+
+function pushPromptHistory(query) {
+  if (!query) return;
+  if (promptHistory[promptHistory.length - 1] !== query) {
+    promptHistory.push(query);
+    if (promptHistory.length > MAX_PROMPT_HISTORY) {
+      promptHistory.shift();
+    }
+  }
+  promptHistoryIndex = -1;
+  promptDraft = "";
 }
 
 async function sendConfirmation(token, approved) {
-  await fetch(`${DAEMON_BASE_URL}/api/confirm`, {
+  await ensureDaemonConfig();
+  await fetch(`${daemonBaseUrl}/api/confirm`, {
     method: "POST",
-    headers: { "Content-Type": "application/json" },
+    headers: buildDaemonHeaders(),
     body: JSON.stringify({ token, approved }),
   });
 }
 
-function renderConfirmationPrompt(payload) {
+function clearPendingConfirmation() {
+  pendingConfirmResolver = null;
+  if (pendingConfirmTimer !== null) {
+    clearInterval(pendingConfirmTimer);
+    pendingConfirmTimer = null;
+  }
+}
+
+function renderConfirmationPrompt(payload, currentQuery) {
+  clearPendingConfirmation();
   const token = payload.token || "";
   const command = payload.command || "";
-  footerMeta.textContent = "confirmación requerida";
-  responseContent.innerHTML = `
-    <div class="confirm-notice">
-      <div class="confirm-title">¿Autorizar ejecución de comando?</div>
-      <pre><code>${escapeHtml(command)}</code></pre>
-      <div class="confirm-actions">
-        <button class="confirm-btn approve" id="confirmApproveBtn">Aprobar</button>
-        <button class="confirm-btn cancel" id="confirmCancelBtn">Cancelar</button>
+  let remaining = Math.max(1, Math.ceil(Number(payload.timeout) || 30));
+  footerMeta.textContent = `confirmación requerida (${remaining}s)`;
+
+  const confirmHtml = `
+    <article class="turn-item">
+      <div class="turn-user">${escapeHtml(currentQuery)}</div>
+      <div class="confirm-notice">
+        <div class="confirm-header">
+          <div class="confirm-title">¿Autorizar ejecución de comando?</div>
+          <span class="confirm-countdown" id="confirmCountdown">${remaining}s</span>
+        </div>
+        <pre><code>${escapeHtml(command)}</code></pre>
+        <div class="confirm-actions">
+          <button class="confirm-btn approve" id="confirmApproveBtn">Aprobar (Y)</button>
+          <button class="confirm-btn cancel" id="confirmCancelBtn">Cancelar (N)</button>
+        </div>
       </div>
-    </div>
+    </article>
   `;
+  renderTurns(confirmHtml);
 
   const approveBtn = document.getElementById("confirmApproveBtn");
   const cancelBtn = document.getElementById("confirmCancelBtn");
+  const countdownEl = document.getElementById("confirmCountdown");
+
   const decide = async (approved) => {
+    if (!pendingConfirmResolver) return;
+    clearPendingConfirmation();
     if (approveBtn) approveBtn.disabled = true;
     if (cancelBtn) cancelBtn.disabled = true;
     footerMeta.textContent = approved ? "ejecutando..." : "cancelado";
     await sendConfirmation(token, approved).catch(() => {});
   };
+
+  pendingConfirmResolver = decide;
+  pendingConfirmTimer = setInterval(() => {
+    remaining -= 1;
+    if (remaining <= 0) {
+      clearPendingConfirmation();
+      if (approveBtn) approveBtn.disabled = true;
+      if (cancelBtn) cancelBtn.disabled = true;
+      if (countdownEl) countdownEl.textContent = "expirado";
+      footerMeta.textContent = "confirmación expirada";
+      return;
+    }
+    if (countdownEl) countdownEl.textContent = `${remaining}s`;
+    footerMeta.textContent = `confirmación requerida (${remaining}s)`;
+  }, 1000);
+
   if (approveBtn) approveBtn.addEventListener("click", () => decide(true));
   if (cancelBtn) cancelBtn.addEventListener("click", () => decide(false));
 }
 
-async function streamQuery(prompt, onToken, onToolCall, onConfirmRequired) {
-  const res = await fetch(`${DAEMON_BASE_URL}/api/chat/stream`, {
+async function streamQuery(prompt, onToken, onToolCall, onConfirmRequired, signal, onConnected) {
+  await ensureDaemonConfig();
+  const res = await fetch(`${daemonBaseUrl}/api/chat/stream`, {
     method: "POST",
-    headers: { "Content-Type": "application/json" },
+    headers: buildDaemonHeaders(),
     body: JSON.stringify({ prompt, session_id: HUD_SESSION_ID }),
+    signal,
   });
 
   if (!res.ok || !res.body) {
     throw new Error(`HTTP ${res.status}`);
   }
+  if (onConnected) onConnected();
 
   const reader = res.body.getReader();
   const decoder = new TextDecoder();
@@ -232,15 +368,27 @@ async function streamQuery(prompt, onToken, onToolCall, onConfirmRequired) {
 }
 
 async function handleSubmit() {
+  if (isSubmitting) return;
   const query = promptInput.value.trim();
   if (!query) return;
 
+  pushPromptHistory(query);
+  promptInput.value = "";
+  isSubmitting = true;
+  activeStreamController = new AbortController();
   setLoading(true);
   await showResultsPanel();
-  responseContent.textContent = "Procesando...";
+
+  renderTurns(`
+    <article class="turn-item">
+      <div class="turn-user">${escapeHtml(query)}</div>
+      <div class="turn-assistant" id="activeTurnBody">Procesando...</div>
+    </article>
+  `);
   footerMeta.textContent = "vaquita";
 
   let accumulated = "";
+  let streamConnected = false;
 
   try {
     let result;
@@ -249,49 +397,86 @@ async function handleSubmit() {
         query,
         (token) => {
           accumulated += token;
-          responseContent.textContent = accumulated;
-          responsePanel.scrollTop = responsePanel.scrollHeight;
+          let activeBody = document.getElementById("activeTurnBody");
+          if (!activeBody) {
+            renderTurns(`
+              <article class="turn-item">
+                <div class="turn-user">${escapeHtml(query)}</div>
+                <div class="turn-assistant" id="activeTurnBody"></div>
+              </article>
+            `);
+            activeBody = document.getElementById("activeTurnBody");
+          }
+          if (activeBody) {
+            activeBody.textContent = accumulated;
+          }
+          responseContent.scrollTop = responseContent.scrollHeight;
         },
         (toolPayload) => {
           const toolName = toolPayload.name || "tool";
           footerMeta.textContent = `ejecutando ${toolName}...`;
-          if (!accumulated) {
-            responseContent.textContent = `Ejecutando ${toolName}...`;
+          const activeBody = document.getElementById("activeTurnBody");
+          if (activeBody && !accumulated) {
+            activeBody.textContent = `Ejecutando ${toolName}...`;
           }
         },
         (confirmPayload) => {
-          renderConfirmationPrompt(confirmPayload);
+          renderConfirmationPrompt(confirmPayload, query);
+        },
+        activeStreamController.signal,
+        () => {
+          streamConnected = true;
         }
       );
-    } catch (_) {
-      result = await invokeTauri("send_query", { prompt: query });
+    } catch (streamErr) {
+      if (streamConnected || streamErr?.name === "AbortError") {
+        throw streamErr;
+      }
+      result = await invokeTauri("send_query", { prompt: query, sessionId: HUD_SESSION_ID });
     }
 
+    clearPendingConfirmation();
     setLoading(false);
-    updateFooter(result.intent);
+    updateFooter(result.intent, result.latency_ms, result.usage);
 
-    if (result.error) {
-      responseContent.innerHTML = formatError(result.error);
-    } else {
-      responseContent.innerHTML = formatMessage(result.response || accumulated);
-    }
+    const renderedHtml = result.error
+      ? formatError(result.error)
+      : formatMessage(result.response || accumulated);
+    hudTurns.push({ prompt: query, html: renderedHtml });
+    renderTurns();
   } catch (err) {
+    clearPendingConfirmation();
     setLoading(false);
-    footerMeta.textContent = "sin conexión";
-    responseContent.innerHTML = formatError(String(err.message || err));
+    if (err?.name === "AbortError") {
+      footerMeta.textContent = "cancelado";
+      renderTurns();
+    } else {
+      footerMeta.textContent = "sin conexión";
+      hudTurns.push({ prompt: query, html: formatError(String(err.message || err)) });
+      renderTurns();
+    }
+  } finally {
+    isSubmitting = false;
+    activeStreamController = null;
   }
 }
 
 async function handleReset() {
+  clearPendingConfirmation();
+  if (activeStreamController) {
+    activeStreamController.abort();
+  }
   try {
-    await fetch(`${DAEMON_BASE_URL}/api/reset`, {
+    await ensureDaemonConfig();
+    await fetch(`${daemonBaseUrl}/api/reset`, {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      headers: buildDaemonHeaders(),
       body: JSON.stringify({ session_id: HUD_SESSION_ID }),
     });
   } catch (_) {
     // Ignore if daemon is unreachable
   }
+  hudTurns.length = 0;
   promptInput.value = "";
   responseContent.textContent = "";
   footerMeta.textContent = "sesión limpiada";
@@ -299,53 +484,139 @@ async function handleReset() {
 }
 
 async function handleVoiceRecord() {
-  if (isRecording) return;
+  if (isRecording || isSubmitting) return;
   isRecording = true;
   micBtn.classList.add("recording");
   setLoading(true);
   promptInput.placeholder = "Escuchando...";
   await showResultsPanel();
-  responseContent.textContent = "Grabando comando de voz...";
+  renderTurns(`
+    <article class="turn-item">
+      <div class="turn-assistant">Grabando comando de voz...</div>
+    </article>
+  `);
   footerMeta.textContent = "micrófono";
 
   try {
-    const result = await invokeTauri("record_voice", { seconds: 4.0 });
+    const result = await invokeTauri("record_voice", { seconds: 4.0, sessionId: HUD_SESSION_ID });
     setLoading(false);
     micBtn.classList.remove("recording");
     promptInput.placeholder = "Ask Vaquita...";
 
+    const spokenPrompt = result.transcribed_prompt || "[voz]";
     if (result.transcribed_prompt) {
-      promptInput.value = result.transcribed_prompt;
+      pushPromptHistory(result.transcribed_prompt);
     }
 
-    updateFooter(result.intent);
+    updateFooter(result.intent, result.latency_ms, result.usage);
 
-    if (result.error) {
-      responseContent.innerHTML = formatError(result.error);
-    } else {
-      responseContent.innerHTML = formatMessage(result.response || "");
-    }
+    const renderedHtml = result.error
+      ? formatError(result.error)
+      : formatMessage(result.response || "");
+    hudTurns.push({ prompt: spokenPrompt, html: renderedHtml });
+    renderTurns();
   } catch (err) {
     setLoading(false);
     micBtn.classList.remove("recording");
     promptInput.placeholder = "Ask Vaquita...";
     footerMeta.textContent = "error";
-    responseContent.innerHTML = formatError(String(err.message || err));
+    hudTurns.push({ prompt: "[voz]", html: formatError(String(err.message || err)) });
+    renderTurns();
   } finally {
     isRecording = false;
   }
 }
 
+async function hydrateHudHistory() {
+  try {
+    await ensureDaemonConfig();
+    const res = await fetch(`${daemonBaseUrl}/api/sessions/${HUD_SESSION_ID}`, {
+      headers: buildDaemonHeaders(),
+    });
+    if (!res.ok) return;
+    const data = await res.json();
+    const messages = Array.isArray(data.messages) ? data.messages : [];
+    let pendingUser = null;
+    for (const msg of messages) {
+      if (msg.role === "user") {
+        pendingUser = msg.content || "";
+        pushPromptHistory(pendingUser);
+      } else if ((msg.role === "model" || msg.role === "assistant") && pendingUser !== null) {
+        hudTurns.push({ prompt: pendingUser, html: formatMessage(msg.content || "") });
+        pendingUser = null;
+      }
+    }
+    if (hudTurns.length > 0) {
+      renderTurns();
+    }
+  } catch (_) {
+    // Ignore when daemon is not up yet
+  }
+}
+
+responseContent.addEventListener("click", async (e) => {
+  const btn = e.target.closest(".copy-code-btn");
+  if (!btn) return;
+  const block = btn.closest(".code-block");
+  const codeEl = block?.querySelector("code");
+  if (!codeEl) return;
+  try {
+    await navigator.clipboard.writeText(codeEl.textContent || "");
+    btn.textContent = "Copiado";
+    setTimeout(() => {
+      btn.textContent = "Copiar";
+    }, 1400);
+  } catch (_) {
+    btn.textContent = "Error";
+  }
+});
+
 promptInput.addEventListener("keydown", (e) => {
   if (e.key === "Enter") {
     e.preventDefault();
     handleSubmit();
+  } else if (e.key === "ArrowUp" && promptHistory.length > 0) {
+    e.preventDefault();
+    if (promptHistoryIndex === -1) {
+      promptDraft = promptInput.value;
+      promptHistoryIndex = promptHistory.length - 1;
+    } else if (promptHistoryIndex > 0) {
+      promptHistoryIndex -= 1;
+    }
+    promptInput.value = promptHistory[promptHistoryIndex];
+  } else if (e.key === "ArrowDown" && promptHistoryIndex !== -1) {
+    e.preventDefault();
+    if (promptHistoryIndex < promptHistory.length - 1) {
+      promptHistoryIndex += 1;
+      promptInput.value = promptHistory[promptHistoryIndex];
+    } else {
+      promptHistoryIndex = -1;
+      promptInput.value = promptDraft;
+    }
   }
 });
 
 window.addEventListener("keydown", (e) => {
+  if (pendingConfirmResolver) {
+    const key = e.key.toLowerCase();
+    if (key === "y" || (e.key === "Enter" && document.activeElement !== promptInput)) {
+      e.preventDefault();
+      pendingConfirmResolver(true);
+      return;
+    }
+    if (key === "n" || e.key === "Escape") {
+      e.preventDefault();
+      pendingConfirmResolver(false);
+      return;
+    }
+  }
+
   if (e.key === "Escape") {
     e.preventDefault();
+    if (isSubmitting && activeStreamController) {
+      activeStreamController.abort();
+      return;
+    }
     if (!responsePanel.classList.contains("hidden")) {
       hideResultsPanel();
     } else {
@@ -363,3 +634,5 @@ window.addEventListener("keydown", (e) => {
 resetBtn.addEventListener("click", handleReset);
 micBtn.addEventListener("click", handleVoiceRecord);
 closeBtn.addEventListener("click", closeWindow);
+
+hydrateHudHistory();
