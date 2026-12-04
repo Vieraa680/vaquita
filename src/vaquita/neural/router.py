@@ -2,6 +2,8 @@ from collections.abc import Sequence
 from importlib.resources import files
 import json
 from pathlib import Path
+import tempfile
+import threading
 
 from vaquita.core.router import BaseIntentRouter, IntentRoute
 from vaquita.neural.intent import FEATURE_SCHEMA_VERSION, IntentClassifier
@@ -50,16 +52,19 @@ class NeuralIntentRouter(BaseIntentRouter):
         self.classifier = classifier
         self.model_path = model_path
         self.dataset_path = dataset_path
+        self._lock = threading.RLock()
         self._samples: list[tuple[str, str]] = list(
             samples if samples is not None else load_bundled_seed_dataset()
         )
 
     @property
     def samples(self) -> list[tuple[str, str]]:
-        return list(self._samples)
+        with self._lock:
+            return list(self._samples)
 
     def route(self, user_input: str) -> IntentRoute:
-        prediction = self.classifier.predict(user_input)
+        with self._lock:
+            prediction = self.classifier.predict(user_input)
         return IntentRoute(
             intent=prediction.label,
             confidence=prediction.confidence,
@@ -72,14 +77,32 @@ class NeuralIntentRouter(BaseIntentRouter):
         )
 
     def save_dataset(self) -> None:
-        if self.dataset_path is None:
-            return
-        self.dataset_path.parent.mkdir(parents=True, exist_ok=True)
-        payload = [
-            {"text": text, "intent": intent}
-            for text, intent in self._samples
-        ]
-        self.dataset_path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+        with self._lock:
+            if self.dataset_path is None:
+                return
+            self.dataset_path.parent.mkdir(parents=True, exist_ok=True)
+            payload = [
+                {"text": text, "intent": intent}
+                for text, intent in self._samples
+            ]
+            serialized = json.dumps(payload, indent=2)
+            tmp_path: Path | None = None
+            try:
+                with tempfile.NamedTemporaryFile(
+                    mode="w",
+                    encoding="utf-8",
+                    dir=self.dataset_path.parent,
+                    prefix=f".{self.dataset_path.name}.",
+                    suffix=".tmp",
+                    delete=False,
+                ) as tmp:
+                    tmp_path = Path(tmp.name)
+                    tmp.write(serialized)
+                tmp_path.replace(self.dataset_path)
+            except Exception:
+                if tmp_path is not None:
+                    tmp_path.unlink(missing_ok=True)
+                raise
 
     def train_and_save(
         self,
@@ -87,16 +110,17 @@ class NeuralIntentRouter(BaseIntentRouter):
         learning_rate: float = 1.0,
         weight_decay: float = 0.002,
     ) -> list[float]:
-        losses = self.classifier.fit(
-            self._samples,
-            epochs=epochs,
-            learning_rate=learning_rate,
-            weight_decay=weight_decay,
-        )
-        if self.model_path is not None:
-            self.classifier.save(self.model_path)
-        self.save_dataset()
-        return losses
+        with self._lock:
+            losses = self.classifier.fit(
+                self._samples,
+                epochs=epochs,
+                learning_rate=learning_rate,
+                weight_decay=weight_decay,
+            )
+            if self.model_path is not None:
+                self.classifier.save(self.model_path)
+            self.save_dataset()
+            return losses
 
     def add_samples(
         self,
@@ -107,16 +131,17 @@ class NeuralIntentRouter(BaseIntentRouter):
         if not samples:
             return
 
-        existing = set(self._samples)
-        for sample in samples:
-            if sample not in existing:
-                self._samples.append(sample)
-                existing.add(sample)
+        with self._lock:
+            existing = set(self._samples)
+            for sample in samples:
+                if sample not in existing:
+                    self._samples.append(sample)
+                    existing.add(sample)
 
-        if retrain:
-            self.train_and_save(epochs=epochs)
-        else:
-            self.save_dataset()
+            if retrain:
+                self.train_and_save(epochs=epochs)
+            else:
+                self.save_dataset()
 
     @classmethod
     def from_path_or_seed(

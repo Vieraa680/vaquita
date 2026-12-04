@@ -4,21 +4,13 @@ from dataclasses import dataclass
 import json
 import math
 from pathlib import Path
-import re
-import unicodedata
+import tempfile
 
+from vaquita.core.text_prep import tokenize as tokenize
 from vaquita.neural.autograd import Value
 from vaquita.neural.mlp import MLP
 
 FEATURE_SCHEMA_VERSION = 2
-
-
-def tokenize(text: str) -> list[str]:
-    normalized = unicodedata.normalize("NFD", text.lower())
-    without_accents = "".join(
-        char for char in normalized if unicodedata.category(char) != "Mn"
-    )
-    return re.findall(r"[a-z0-9]+", without_accents)
 
 
 def _extract_prefix_stems(tokens: Sequence[str], length: int = 4) -> list[str]:
@@ -392,7 +384,24 @@ class IntentClassifier:
                 for layer in self._mlp.layers
             ],
         }
-        target.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+        serialized = json.dumps(payload, indent=2)
+        tmp_path: Path | None = None
+        try:
+            with tempfile.NamedTemporaryFile(
+                mode="w",
+                encoding="utf-8",
+                dir=target.parent,
+                prefix=f".{target.name}.",
+                suffix=".tmp",
+                delete=False,
+            ) as tmp:
+                tmp_path = Path(tmp.name)
+                tmp.write(serialized)
+            tmp_path.replace(target)
+        except Exception:
+            if tmp_path is not None:
+                tmp_path.unlink(missing_ok=True)
+            raise
 
     @classmethod
     def load(cls, path: str | Path) -> "IntentClassifier":

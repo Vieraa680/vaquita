@@ -6,8 +6,8 @@ from pathlib import Path
 import sqlite3
 import uuid
 
+from vaquita.core.text_prep import tokenize
 from vaquita.memory.base import BaseMemory, MemoryRecord
-from vaquita.neural.intent import tokenize
 
 DEFAULT_MEMORY_DB_PATH = Path.home() / ".config" / "vaquita" / "memory.db"
 

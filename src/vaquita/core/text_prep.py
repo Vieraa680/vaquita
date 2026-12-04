@@ -15,6 +15,15 @@ def normalize_text(text: str) -> str:
     return " ".join(cleaned.split())
 
 
+def tokenize(text: str) -> list[str]:
+    """Return lowercase ASCII alphanumeric tokens with diacritics removed."""
+    normalized = unicodedata.normalize("NFD", text.lower())
+    without_accents = "".join(
+        char for char in normalized if unicodedata.category(char) != "Mn"
+    )
+    return re.findall(r"[a-z0-9]+", without_accents)
+
+
 def _strip_leading_prefixes(clause: str, prefixes: tuple[str, ...]) -> str:
     if not prefixes:
         return clause

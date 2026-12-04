@@ -6,6 +6,8 @@
   {"text": "que ip tengo ahora", "intent": "sys_ip"},
   {"text": "che tirame mi ip local", "intent": "sys_ip"},
   {"text": "me decis que ip tiene la pc", "intent": "sys_ip"},
+  {"text": "what is my local ip address", "intent": "sys_ip"},
+  {"text": "show my ip address", "intent": "sys_ip"},
 
   {"text": "cuanta ram tengo", "intent": "sys_ram"},
   {"text": "uso de memoria ram", "intent": "sys_ram"},
@@ -16,6 +18,8 @@
   {"text": "como viene la ram ahora", "intent": "sys_ram"},
   {"text": "che cuanta ram esta usando", "intent": "sys_ram"},
   {"text": "tirame el estado de la memoria", "intent": "sys_ram"},
+  {"text": "check ram usage", "intent": "sys_ram"},
+  {"text": "how much free memory do i have", "intent": "sys_ram"},
 
   {"text": "revisa el espacio en disco", "intent": "sys_disk"},
   {"text": "cuanto disco queda libre", "intent": "sys_disk"},
@@ -24,6 +28,8 @@
   {"text": "decime el espacio en disco", "intent": "sys_disk"},
   {"text": "como viene el disco de lleno", "intent": "sys_disk"},
   {"text": "me decis cuanto almacenamiento queda", "intent": "sys_disk"},
+  {"text": "check disk space", "intent": "sys_disk"},
+  {"text": "how much disk usage is left", "intent": "sys_disk"},
 
   {"text": "cuanta bateria queda", "intent": "sys_battery"},
   {"text": "nivel de bateria", "intent": "sys_battery"},
@@ -32,6 +38,7 @@
   {"text": "porcentaje de bateria actual", "intent": "sys_battery"},
   {"text": "cuanta bata me queda", "intent": "sys_battery"},
   {"text": "como esta cargando la bateria", "intent": "sys_battery"},
+  {"text": "check battery level", "intent": "sys_battery"},
 
   {"text": "temperatura de cpu", "intent": "sys_temp"},
   {"text": "cuanto calienta el procesador", "intent": "sys_temp"},
@@ -39,6 +46,7 @@
   {"text": "como esta la temp cpu", "intent": "sys_temp"},
   {"text": "que temperatura tiene la pc", "intent": "sys_temp"},
   {"text": "esta muy caliente el micro", "intent": "sys_temp"},
+  {"text": "check cpu temperature", "intent": "sys_temp"},
 
   {"text": "que hora es", "intent": "sys_time"},
   {"text": "decime la hora", "intent": "sys_time"},
@@ -46,6 +54,7 @@
   {"text": "me pasas la hora", "intent": "sys_time"},
   {"text": "que hora tenes", "intent": "sys_time"},
   {"text": "me decis que hora es", "intent": "sys_time"},
+  {"text": "what time is it", "intent": "sys_time"},
 
   {"text": "que dia es hoy", "intent": "sys_date"},
   {"text": "que fecha es hoy", "intent": "sys_date"},
@@ -53,6 +62,7 @@
   {"text": "decime la fecha de hoy", "intent": "sys_date"},
   {"text": "que dia es hoy en formato texto", "intent": "sys_date"},
   {"text": "a cuanto estamos hoy", "intent": "sys_date"},
+  {"text": "what date is today", "intent": "sys_date"},
 
   {"text": "uptime del sistema", "intent": "sys_uptime"},
   {"text": "cuanto tiempo lleva prendida", "intent": "sys_uptime"},
@@ -60,6 +70,7 @@
   {"text": "hace cuanto esta encendida la pc", "intent": "sys_uptime"},
   {"text": "decime el uptime", "intent": "sys_uptime"},
   {"text": "hace cuanto prendi la compu", "intent": "sys_uptime"},
+  {"text": "show system uptime", "intent": "sys_uptime"},
 
   {"text": "lista los procesos activos del sistema", "intent": "terminal"},
   {"text": "muestra puertos abiertos y conexiones de red", "intent": "terminal"},
@@ -70,6 +81,8 @@
   {"text": "mata el proceso que esta colgado", "intent": "terminal"},
   {"text": "tirame los procesos que mas consumen", "intent": "terminal"},
   {"text": "fijate que hay en este directorio", "intent": "terminal"},
+  {"text": "list running processes and open ports", "intent": "terminal"},
+  {"text": "check systemd journal logs", "intent": "terminal"},
 
   {"text": "apaga la luz del cuarto", "intent": "domotica"},
   {"text": "enciende la luz de la sala", "intent": "domotica"},
@@ -82,6 +95,8 @@
   {"text": "que eventos tengo en la agenda hoy", "intent": "agenda"},
   {"text": "programa una cita con el doctor", "intent": "agenda"},
   {"text": "crea un recordatorio para comprar cafe", "intent": "agenda"},
+  {"text": "set a reminder for tomorrow", "intent": "agenda"},
+  {"text": "list my pending reminders", "intent": "agenda"},
 
   {"text": "pausa la musica", "intent": "sys_media"},
   {"text": "reproduce la cancion", "intent": "sys_media"},
@@ -91,6 +106,8 @@
   {"text": "baja el volumen del audio", "intent": "sys_media"},
   {"text": "silencia el sonido", "intent": "sys_media"},
   {"text": "pon el volumen al cincuenta por ciento", "intent": "sys_media"},
+  {"text": "pause the music", "intent": "sys_media"},
+  {"text": "turn up the volume", "intent": "sys_media"},
 
   {"text": "lee el archivo readme", "intent": "sys_files"},
   {"text": "mostrame el contenido de este archivo", "intent": "sys_files"},
@@ -98,6 +115,8 @@
   {"text": "busca este texto en los archivos", "intent": "sys_files"},
   {"text": "busca donde aparece esta funcion en el proyecto", "intent": "sys_files"},
   {"text": "abri y lee el archivo de configuracion", "intent": "sys_files"},
+  {"text": "read the readme file", "intent": "sys_files"},
+  {"text": "search for this function in files", "intent": "sys_files"},
 
   {"text": "copia este texto al portapapeles", "intent": "sys_desktop"},
   {"text": "lee lo que tengo en el portapapeles", "intent": "sys_desktop"},
@@ -106,6 +125,8 @@
   {"text": "subi el brillo de la pantalla", "intent": "sys_desktop"},
   {"text": "baja el brillo del monitor", "intent": "sys_desktop"},
   {"text": "pon el brillo al cincuenta por ciento", "intent": "sys_desktop"},
+  {"text": "copy this text to clipboard", "intent": "sys_desktop"},
+  {"text": "set screen brightness to fifty percent", "intent": "sys_desktop"},
 
   {"text": "hola vaquita como estas", "intent": "charla"},
   {"text": "buenos dias que tal todo", "intent": "charla"},
@@ -119,5 +140,7 @@
   {"text": "che contame algo interesante", "intent": "charla"},
   {"text": "que es la memoria ram", "intent": "charla"},
   {"text": "como funciona la memoria ram", "intent": "charla"},
-  {"text": "como liberar ram en linux", "intent": "charla"}
+  {"text": "como liberar ram en linux", "intent": "charla"},
+  {"text": "hello how are you doing", "intent": "charla"},
+  {"text": "explain how linux kernel works", "intent": "charla"}
 ]
