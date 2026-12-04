@@ -198,6 +198,25 @@ def _normalize_session_id(raw: Any) -> str:
     return cleaned or "default"
 
 
+def _close_resource(resource: object | None, seen: set[int] | None = None) -> None:
+    if resource is None:
+        return
+    if seen is not None:
+        rid = id(resource)
+        if rid in seen:
+            return
+        seen.add(rid)
+    close_fn = getattr(resource, "close", None)
+    if callable(close_fn):
+        close_fn()
+
+
+def _close_agent_provider(agent: object | None, seen: set[int] | None = None) -> None:
+    if agent is None:
+        return
+    _close_resource(getattr(agent, "provider", None), seen=seen)
+
+
 class VaquitaHTTPServer(http.server.ThreadingHTTPServer):
     """Custom HTTP server holding references to session agents and stores."""
 
@@ -240,6 +259,7 @@ class VaquitaHTTPServer(http.server.ThreadingHTTPServer):
         self.profile_store = profile_store
         self.transcriber = transcriber or create_transcriber()
         self.recorder = recorder or create_audio_recorder()
+        self._recorder_lock = threading.Lock()
         self.provider_name = provider_name
         self.allowed_origins = _parse_allowed_origins(allowed_origins)
         self.reminder_store = reminder_store
@@ -272,6 +292,7 @@ class VaquitaHTTPServer(http.server.ThreadingHTTPServer):
                 agent, lock = self._sessions.pop(key)
                 with lock:
                     agent.reset()
+                    _close_agent_provider(agent)
                 removed_mem = True
         removed_db = self.session_store.delete_session(key) if self.session_store is not None else False
         return removed_mem or removed_db
@@ -318,7 +339,9 @@ class VaquitaHTTPServer(http.server.ThreadingHTTPServer):
         return [
             {"role": m.role, "content": m.content or ""}
             for m in messages
-            if m.role in ("user", "model", "assistant") and m.content
+            if m.role in ("user", "model", "assistant")
+            and m.content
+            and not getattr(m, "tool_calls", None)
         ]
 
     def record_telemetry(self, usage: TokenUsage) -> None:
@@ -356,8 +379,22 @@ class VaquitaHTTPServer(http.server.ThreadingHTTPServer):
                 evict_key = next((k for k in self._sessions if k != "default"), None)
                 if evict_key is None:
                     break
-                self._sessions.pop(evict_key, None)
+                evicted = self._sessions.pop(evict_key, None)
+                if evicted is not None:
+                    evicted_agent, evicted_lock = evicted
+                    with evicted_lock:
+                        _close_agent_provider(evicted_agent)
             return entry
+
+    def close_resources(self) -> None:
+        seen: set[int] = set()
+        with self._sessions_lock:
+            cached = list(self._sessions.values())
+            ephemeral = self._ephemeral_agent
+        for agent, _lock in cached:
+            _close_agent_provider(agent, seen=seen)
+        _close_agent_provider(ephemeral, seen=seen)
+        _close_resource(self.transcriber, seen=seen)
 
 
 class VaquitaRequestHandler(http.server.BaseHTTPRequestHandler):
@@ -820,7 +857,8 @@ class VaquitaRequestHandler(http.server.BaseHTTPRequestHandler):
                 audio_bytes = base64.b64decode(str(body["audio_base64"]))
             else:
                 record_seconds = float(body.get("record_seconds", 4.0))
-                audio_bytes = self.server.recorder.record(duration_seconds=record_seconds)
+                with self.server._recorder_lock:
+                    audio_bytes = self.server.recorder.record(duration_seconds=record_seconds)
 
             transcribed_prompt = self.server.transcriber.transcribe(audio_bytes)
             if not transcribed_prompt.strip():
@@ -989,8 +1027,10 @@ class VaquitaServer:
             self._scheduler.stop()
             self._scheduler = None
         if self._httpd is not None:
-            self._httpd.shutdown()
+            if self._thread is not None and self._thread.is_alive():
+                self._httpd.shutdown()
             self._httpd.server_close()
+            self._httpd.close_resources()
             self._httpd = None
         if self._thread is not None:
             self._thread.join(timeout=2.0)
