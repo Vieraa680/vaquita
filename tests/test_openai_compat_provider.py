@@ -43,11 +43,12 @@ def test_provider_generate_text() -> None:
         ]
     }
 
-    with patch("requests.post", return_value=mock_response) as mock_post:
+    with patch.object(provider._session, "post", return_value=mock_response) as mock_post:
         resp = provider.generate([Message(role="user", content="status")])
         assert resp.text == "All systems operational"
         assert resp.tool_calls == []
         mock_post.assert_called_once()
+        mock_response.close.assert_called_once()
 
 
 def test_provider_generate_tool_call() -> None:
@@ -83,7 +84,7 @@ def test_provider_generate_tool_call() -> None:
         )
     ]
 
-    with patch("requests.post", return_value=mock_response):
+    with patch.object(provider._session, "post", return_value=mock_response):
         resp = provider.generate([Message(role="user", content="check ram")], tools=tools)
         assert resp.text is None
         assert len(resp.tool_calls) == 1
@@ -112,7 +113,7 @@ def test_provider_multi_turn_payload() -> None:
         Message(role="tool", name="bash", content="up 2 hours", tool_call_id="call_99"),
     ]
 
-    with patch("requests.post", return_value=mock_response) as mock_post:
+    with patch.object(provider._session, "post", return_value=mock_response) as mock_post:
         resp = provider.generate(messages)
         assert resp.text == "Done"
         sent_json = mock_post.call_args.kwargs["json"]
@@ -128,9 +129,10 @@ def test_provider_auth_error_status_code() -> None:
     mock_response.status_code = 401
     mock_response.text = "Unauthorized"
 
-    with patch("requests.post", return_value=mock_response):
+    with patch.object(provider._session, "post", return_value=mock_response):
         with pytest.raises(ProviderAuthError, match="401"):
             provider.generate([Message(role="user", content="hello")])
+    mock_response.close.assert_called_once()
 
 
 def test_provider_server_error_status_code() -> None:
@@ -139,9 +141,10 @@ def test_provider_server_error_status_code() -> None:
     mock_response.status_code = 500
     mock_response.text = "Internal Server Error"
 
-    with patch("requests.post", return_value=mock_response):
+    with patch.object(provider._session, "post", return_value=mock_response):
         with pytest.raises(ProviderError, match="500"):
             provider.generate([Message(role="user", content="hello")])
+    mock_response.close.assert_called_once()
 
 
 def test_provider_empty_choices_raises_provider_error() -> None:
@@ -151,15 +154,16 @@ def test_provider_empty_choices_raises_provider_error() -> None:
     mock_response.json.return_value = {"choices": []}
     mock_response.text = '{"choices": []}'
 
-    with patch("requests.post", return_value=mock_response):
+    with patch.object(provider._session, "post", return_value=mock_response):
         with pytest.raises(ProviderError, match="no choices"):
             provider.generate([Message(role="user", content="hello")])
+    mock_response.close.assert_called_once()
 
 
 def test_provider_network_exception() -> None:
-    provider = OpenAICompatibleProvider(api_key="test_key")
+    provider = OpenAICompatibleProvider(api_key="test_key", max_retries=0)
 
-    with patch("requests.post", side_effect=requests.ConnectionError("Connection refused")):
+    with patch.object(provider._session, "post", side_effect=requests.ConnectionError("Connection refused")):
         with pytest.raises(ProviderError, match="HTTP request failed"):
             provider.generate([Message(role="user", content="hello")])
 
@@ -188,7 +192,7 @@ def test_provider_generate_stream_tokens_and_tool_calls() -> None:
     mock_response.iter_lines.return_value = sse_lines
 
     tokens: list[str] = []
-    with patch("requests.post", return_value=mock_response):
+    with patch.object(provider._session, "post", return_value=mock_response):
         resp = provider.generate_stream(
             [Message(role="user", content="hola")],
             on_token=tokens.append,
@@ -199,6 +203,25 @@ def test_provider_generate_stream_tokens_and_tool_calls() -> None:
     assert len(resp.tool_calls) == 1
     assert resp.tool_calls[0].name == "bash"
     assert resp.tool_calls[0].arguments == {"command": "ls"}
+    mock_response.close.assert_called_once()
+
+
+def test_provider_generate_stream_closes_response_on_callback_error() -> None:
+    provider = OpenAICompatibleProvider(api_key="", require_api_key=False)
+    mock_response = MagicMock()
+    mock_response.status_code = 200
+    mock_response.iter_lines.return_value = [
+        b'data: {"choices":[{"delta":{"content":"chunk"}}]}',
+    ]
+
+    def failing_callback(_token: str) -> None:
+        raise BrokenPipeError("client gone")
+
+    with patch.object(provider._session, "post", return_value=mock_response):
+        with pytest.raises(BrokenPipeError):
+            provider.generate_stream([Message(role="user", content="hola")], on_token=failing_callback)
+
+    mock_response.close.assert_called_once()
 
 
 def test_provider_optional_sampling_parameters_in_payload() -> None:
@@ -237,7 +260,7 @@ def test_provider_retries_on_429_and_503_with_backoff() -> None:
         "choices": [{"message": {"role": "assistant", "content": "Recovered"}}]
     }
 
-    with patch("requests.post", side_effect=[resp_429, resp_503, resp_ok]) as mock_post:
+    with patch.object(provider._session, "post", side_effect=[resp_429, resp_503, resp_ok]) as mock_post:
         result = provider.generate([Message(role="user", content="hola")])
 
     assert result.text == "Recovered"
@@ -264,7 +287,7 @@ def test_provider_parses_retry_delay_from_groq_429_body() -> None:
         "choices": [{"message": {"role": "assistant", "content": "Ok after wait"}}]
     }
 
-    with patch("requests.post", side_effect=[resp_429, resp_ok]):
+    with patch.object(provider._session, "post", side_effect=[resp_429, resp_ok]):
         result = provider.generate([Message(role="user", content="hola")])
 
     assert result.text == "Ok after wait"
@@ -288,7 +311,7 @@ def test_provider_stream_retries_before_first_token() -> None:
     ]
 
     tokens: list[str] = []
-    with patch("requests.post", side_effect=[resp_503, resp_ok]):
+    with patch.object(provider._session, "post", side_effect=[resp_503, resp_ok]):
         result = provider.generate_stream(
             [Message(role="user", content="hola")],
             on_token=tokens.append,

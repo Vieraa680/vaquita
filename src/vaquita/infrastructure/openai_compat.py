@@ -13,6 +13,7 @@ from vaquita.core.providers import (
     Message,
     ProviderAuthError,
     ProviderError,
+    TokenUsage,
     ToolCall,
     ToolDefinition,
 )
@@ -49,6 +50,24 @@ def _parse_tool_calls(raw_calls: list[dict[str, Any]]) -> list[ToolCall]:
     return tool_calls
 
 
+def _parse_usage(raw_usage: Any) -> TokenUsage | None:
+    if not isinstance(raw_usage, dict):
+        return None
+    try:
+        prompt_tokens = int(raw_usage.get("prompt_tokens") or 0)
+        completion_tokens = int(raw_usage.get("completion_tokens") or 0)
+        total_tokens = int(raw_usage.get("total_tokens") or (prompt_tokens + completion_tokens))
+    except (TypeError, ValueError):
+        return None
+    if prompt_tokens == 0 and completion_tokens == 0 and total_tokens == 0:
+        return None
+    return TokenUsage(
+        prompt_tokens=prompt_tokens,
+        completion_tokens=completion_tokens,
+        total_tokens=total_tokens,
+    )
+
+
 def _resolve_float_env(env_name: str, default: float | None) -> float | None:
     raw = os.getenv(env_name)
     return float(raw) if raw else default
@@ -70,6 +89,7 @@ class OpenAICompatibleProvider(BaseLLMProvider):
         max_retries: int = 2,
         retry_backoff_seconds: float = 0.25,
         sleep_fn: Callable[[float], None] = time.sleep,
+        session: requests.Session | None = None,
     ) -> None:
         resolved_key = api_key if api_key is not None else (os.getenv("GROQ_API_KEY") or os.getenv("OPENAI_API_KEY") or "")
         if require_api_key and not resolved_key:
@@ -90,6 +110,10 @@ class OpenAICompatibleProvider(BaseLLMProvider):
         self.max_retries = max(0, int(env_retries) if env_retries else max_retries)
         self.retry_backoff_seconds = max(0.0, retry_backoff_seconds)
         self._sleep_fn = sleep_fn
+        self._session = session or requests.Session()
+
+    def close(self) -> None:
+        self._session.close()
 
     def _build_headers(self) -> dict[str, str]:
         headers = {"Content-Type": "application/json"}
@@ -152,6 +176,7 @@ class OpenAICompatibleProvider(BaseLLMProvider):
             payload["repeat_penalty"] = self.repeat_penalty
         if stream:
             payload["stream"] = True
+            payload["stream_options"] = {"include_usage": True}
 
         if tools:
             payload["tools"] = [
@@ -214,7 +239,7 @@ class OpenAICompatibleProvider(BaseLLMProvider):
         headers = self._build_headers()
         for attempt in range(self.max_retries + 1):
             try:
-                response = requests.post(
+                response = self._session.post(
                     endpoint,
                     headers=headers,
                     json=payload,
@@ -235,7 +260,11 @@ class OpenAICompatibleProvider(BaseLLMProvider):
                 self._sleep_fn(delay)
                 continue
 
-            self._raise_for_status(response)
+            try:
+                self._raise_for_status(response)
+            except ProviderError:
+                response.close()
+                raise
             return response
 
         raise ProviderError("HTTP request failed after exhausting retries.")
@@ -253,18 +282,22 @@ class OpenAICompatibleProvider(BaseLLMProvider):
         )
 
         try:
-            data = response.json()
-        except ValueError as exc:
-            raise ProviderError(f"Invalid JSON response: {response.text}") from exc
+            try:
+                data = response.json()
+            except ValueError as exc:
+                raise ProviderError(f"Invalid JSON response: {response.text}") from exc
 
-        choices = data.get("choices")
-        if not choices:
-            raise ProviderError(f"API returned no choices: {response.text}")
+            choices = data.get("choices")
+            if not choices:
+                raise ProviderError(f"API returned no choices: {response.text}")
 
-        choice = choices[0].get("message", {})
-        text_content = choice.get("content")
-        tool_calls = _parse_tool_calls(choice.get("tool_calls", []))
-        return LLMResponse(text=text_content, tool_calls=tool_calls)
+            choice = choices[0].get("message", {})
+            text_content = choice.get("content")
+            tool_calls = _parse_tool_calls(choice.get("tool_calls", []))
+            usage = _parse_usage(data.get("usage"))
+            return LLMResponse(text=text_content, tool_calls=tool_calls, usage=usage)
+        finally:
+            response.close()
 
     def generate_stream(
         self,
@@ -281,49 +314,57 @@ class OpenAICompatibleProvider(BaseLLMProvider):
 
         text_parts: list[str] = []
         accumulated_calls: dict[int, dict[str, Any]] = {}
+        final_usage: TokenUsage | None = None
 
-        for raw_line in response.iter_lines(decode_unicode=False):
-            if not raw_line:
-                continue
-            decoded = raw_line.decode("utf-8", errors="replace") if isinstance(raw_line, bytes) else str(raw_line)
-            line = decoded.strip()
-            if not line.startswith("data:"):
-                continue
-            data_str = line[5:].strip()
-            if data_str == "[DONE]":
-                break
+        try:
+            for raw_line in response.iter_lines(decode_unicode=False):
+                if not raw_line:
+                    continue
+                decoded = raw_line.decode("utf-8", errors="replace") if isinstance(raw_line, bytes) else str(raw_line)
+                line = decoded.strip()
+                if not line.startswith("data:"):
+                    continue
+                data_str = line[5:].strip()
+                if data_str == "[DONE]":
+                    break
 
-            try:
-                chunk = json.loads(data_str)
-            except ValueError:
-                continue
+                try:
+                    chunk = json.loads(data_str)
+                except ValueError:
+                    continue
 
-            choices = chunk.get("choices") or []
-            if not choices:
-                continue
-            delta = choices[0].get("delta") or {}
+                chunk_usage = _parse_usage(chunk.get("usage"))
+                if chunk_usage is not None:
+                    final_usage = chunk_usage
 
-            content_piece = delta.get("content")
-            if isinstance(content_piece, str) and content_piece:
-                text_parts.append(content_piece)
-                if on_token is not None:
-                    on_token(content_piece)
+                choices = chunk.get("choices") or []
+                if not choices:
+                    continue
+                delta = choices[0].get("delta") or {}
 
-            for tc_delta in delta.get("tool_calls") or []:
-                idx = int(tc_delta.get("index", 0))
-                slot = accumulated_calls.setdefault(
-                    idx,
-                    {"id": None, "function": {"name": "", "arguments": ""}},
-                )
-                if tc_delta.get("id"):
-                    slot["id"] = tc_delta["id"]
-                fn = tc_delta.get("function") or {}
-                if fn.get("name"):
-                    slot["function"]["name"] += str(fn["name"])
-                if fn.get("arguments"):
-                    slot["function"]["arguments"] += str(fn["arguments"])
+                content_piece = delta.get("content")
+                if isinstance(content_piece, str) and content_piece:
+                    text_parts.append(content_piece)
+                    if on_token is not None:
+                        on_token(content_piece)
+
+                for tc_delta in delta.get("tool_calls") or []:
+                    idx = int(tc_delta.get("index", 0))
+                    slot = accumulated_calls.setdefault(
+                        idx,
+                        {"id": None, "function": {"name": "", "arguments": ""}},
+                    )
+                    if tc_delta.get("id"):
+                        slot["id"] = tc_delta["id"]
+                    fn = tc_delta.get("function") or {}
+                    if fn.get("name"):
+                        slot["function"]["name"] += str(fn["name"])
+                    if fn.get("arguments"):
+                        slot["function"]["arguments"] += str(fn["arguments"])
+        finally:
+            response.close()
 
         full_text = "".join(text_parts) if text_parts else None
         ordered_raw_calls = [accumulated_calls[k] for k in sorted(accumulated_calls)]
         tool_calls = _parse_tool_calls(ordered_raw_calls)
-        return LLMResponse(text=full_text, tool_calls=tool_calls)
+        return LLMResponse(text=full_text, tool_calls=tool_calls, usage=final_usage)
