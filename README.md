@@ -120,6 +120,7 @@ vaquita ls -la /var/log
 ### Command Flags
 
 - `--version`: Prints the installed Vaquita version and exits.
+- `-v`, `--verbose`: Enables verbose debug logging.
 - `-y`, `--yes`: Auto-approves mutating commands (e.g. `rm`, `kill`, `systemctl restart`) without interactive confirmation.
 - `--provider`: Selects the provider (`groq`, `llamacpp`, `nvidia`, `openai_compat`).
 - `--teach INTENT TEXT`: Teaches the local intent router a new phrase and retrains.
@@ -150,12 +151,13 @@ vaquita -y "create a backup directory in /tmp/backup"
 
 ### Local HTTP/SSE Daemon (`--serve`)
 
-CORS is restricted to local origins (`localhost`, `127.0.0.1`, `tauri://localhost`, `http://tauri.localhost`, extensible via `VAQUITA_ALLOWED_ORIGINS`), conversation histories are isolated per `session_id` (e.g. `hud`, `default`, or `--session <name>`), and turns are serialized per session.
+CORS is restricted to local origins (`localhost`, `127.0.0.1`, `tauri://localhost`, `http://tauri.localhost`, extensible via `VAQUITA_ALLOWED_ORIGINS`), private endpoints are protected by a local bearer token (`~/.config/vaquita/daemon.token` with `0600` permissions or `VAQUITA_DAEMON_TOKEN`), conversation histories are isolated and persisted in SQLite per `session_id` (e.g. `hud`, `default`, or `--session <name>`), and turns are serialized per session.
 
 Endpoints:
-- `GET /api/health` — daemon status, startup version, uptime, and active provider.
+- `GET /api/health` — daemon status, startup version, uptime, active provider, auth flag, and cumulative token telemetry.
 - `GET /api/profile` — current profile facts and formatted context.
 - `GET /api/reminders?status=pending|done|cancelled|all` — stored reminders.
+- `GET /api/sessions`, `GET /api/sessions/<id>`, `DELETE /api/sessions/<id>` — inspect or delete persisted conversation sessions.
 - `POST /api/chat` and `POST /api/chat/stream` — chat and SSE streaming (`token`, `tool_call`, `confirm_required`, `done`, `error`).
 - `POST /api/confirm` — resolves a pending `confirm_required` token (`approved: true|false`).
 - `POST /api/voice` — microphone/audio transcription and execution.
