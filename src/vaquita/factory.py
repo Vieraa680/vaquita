@@ -20,6 +20,7 @@ from vaquita.core.voice import (
     BaseSpeechSynthesizer,
     BaseWakeWordDetector,
     BaseWakeWordListener,
+    TranscriptionError,
     WakeWordModelError,
 )
 from vaquita.infrastructure.fast_path import LocalFastPath
@@ -37,7 +38,9 @@ from vaquita.infrastructure.wake_word import LocalWakeWordListener
 from vaquita.memory import (
     BaseMemory,
     BaseProfileStore,
+    BaseSessionStore,
     EpisodicMemoryStore,
+    SQLiteSessionStore,
     UserProfileStore,
 )
 from vaquita.neural.router import NeuralIntentRouter
@@ -87,6 +90,10 @@ def create_profile_store(path: Path | str | None = None) -> BaseProfileStore:
 
 def create_episodic_memory(db_path: Path | str | None = None) -> BaseMemory:
     return EpisodicMemoryStore(db_path=db_path)
+
+
+def create_session_store(db_path: Path | str | None = None) -> BaseSessionStore:
+    return SQLiteSessionStore(db_path=db_path)
 
 
 def create_reminder_store(db_path: Path | str | None = None) -> BaseReminderStore:
@@ -149,7 +156,7 @@ def create_transcriber(
             return GroqAudioTranscriber(api_key=key)
         try:
             return VoskAudioTranscriber(model_path=model_path)
-        except Exception:
+        except (TranscriptionError, WakeWordModelError, OSError):
             return None
 
     raise ValueError(f"Unknown transcriber backend '{selected}'. Supported: auto, groq, vosk.")
@@ -313,6 +320,10 @@ def create_fast_path(
     )
 
 
+def _today_iso() -> str:
+    return date.today().isoformat()
+
+
 def create_agent(
     provider_name: str | None = None,
     provider: BaseLLMProvider | None = None,
@@ -390,11 +401,10 @@ def create_agent(
 
     if system_prompt is not None:
         resolved_system_prompt = system_prompt
+        resolved_date_provider: Callable[[], str] | None = None
     else:
-        resolved_system_prompt = build_system_prompt(
-            detect_host().format_context(),
-            current_date=date.today().isoformat(),
-        )
+        resolved_system_prompt = build_system_prompt(detect_host().format_context())
+        resolved_date_provider = _today_iso
 
     resolved_router = router
     if resolved_router is None and enable_router:
@@ -417,4 +427,5 @@ def create_agent(
         fast_path=resolved_fast_path,
         episodic_memory=resolved_episodic,
         profile_store=resolved_profile,
+        date_provider=resolved_date_provider,
     )

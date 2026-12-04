@@ -15,8 +15,13 @@ from vaquita.core.voice import (
     BaseWakeWordDetector,
     BaseWakeWordListener,
     RecordingError,
+    TranscriptionError,
+    VoiceError,
     WakeWordEvent,
 )
+from vaquita.logging_utils import get_logger
+
+_LOGGER = get_logger(__name__)
 
 _WAKE_REGEX = re.compile(
     r"^(?:(?:oye|hey|hola|ok)\s+)?(?:la\s+)?(?:vaquita|paquita|bakita)[,\s]*(.*)$",
@@ -77,7 +82,8 @@ class TranscriberWakeWordDetector(BaseWakeWordDetector):
         wav_data = pcm_to_wav(raw_pcm, sample_rate=self.sample_rate)
         try:
             transcript = self.transcriber.transcribe(wav_data)
-        except Exception:
+        except (TranscriptionError, VoiceError, OSError) as exc:
+            _LOGGER.warning("Wake-word transcription failed: %s", exc)
             return None
 
         is_wake, wake_word, cmd = parse_wake_word(transcript)
@@ -226,7 +232,8 @@ class LocalWakeWordListener(BaseWakeWordListener):
     def _loop(self, on_wake: Callable[[WakeWordEvent], None]) -> None:
         try:
             self._process = self._spawn_capture_process()
-        except Exception:
+        except (RecordingError, OSError) as exc:
+            _LOGGER.error("Failed to start wake-word audio capture: %s", exc)
             self._running = False
             return
 

@@ -71,9 +71,19 @@ def ensure_vosk_model(
         with tempfile.NamedTemporaryFile(dir=models_dir, suffix=".zip", delete=False) as tmp:
             tmp_zip = Path(tmp.name)
 
-        urllib.request.urlretrieve(model_url, tmp_zip)
+        with urllib.request.urlopen(model_url, timeout=60.0) as resp:
+            with tmp_zip.open("wb") as out_file:
+                shutil.copyfileobj(resp, out_file)
+
+        resolved_dest = models_dir.resolve()
         with zipfile.ZipFile(tmp_zip, "r") as archive:
-            archive.extractall(models_dir)
+            for member in archive.infolist():
+                member_target = (resolved_dest / member.filename).resolve()
+                if member_target != resolved_dest and resolved_dest not in member_target.parents:
+                    raise WakeWordModelError(
+                        f"Refusing to extract unsafe archive path: {member.filename}"
+                    )
+            archive.extractall(resolved_dest)
     except Exception as exc:
         if target_dir.exists():
             shutil.rmtree(target_dir, ignore_errors=True)

@@ -1,44 +1,19 @@
 import os
 from pathlib import Path
-import shutil
 import subprocess
 from typing import Any
 import urllib.parse
 
 from vaquita.core.providers import ToolDefinition
+from vaquita.infrastructure.process import (
+    find_binary,
+    run_argv,
+    run_argv_stdin_devnull,
+    spawn_detached,
+)
 from vaquita.tools.base import BaseTool
 
 _MAX_CLIPBOARD_CHARS = 4000
-
-
-def _run_cmd(
-    args: list[str],
-    *,
-    input_text: str | None = None,
-    timeout: float = 5.0,
-) -> tuple[int, str, str]:
-    proc = subprocess.run(
-        args,
-        input=input_text,
-        capture_output=True,
-        text=True,
-        timeout=timeout,
-        check=False,
-    )
-    return proc.returncode, proc.stdout, proc.stderr.strip()
-
-
-def _run_clipboard_write(args: list[str], text: str, timeout: float = 5.0) -> int:
-    proc = subprocess.run(
-        args,
-        input=text,
-        text=True,
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
-        timeout=timeout,
-        check=False,
-    )
-    return proc.returncode
 
 
 def _resolve_clipboard_command(action: str) -> list[str] | None:
@@ -67,7 +42,7 @@ def _resolve_clipboard_command(action: str) -> list[str] | None:
         ]
 
     for binary, cmd in (wayland_first if is_wayland else x11_first):
-        if shutil.which(binary):
+        if find_binary(binary):
             return cmd
     return None
 
@@ -112,7 +87,7 @@ class ClipboardTool(BaseTool):
                 return "Error: 'text' must not be empty when writing to clipboard."
             text = str(raw_text)
             try:
-                code = _run_clipboard_write(cmd, text)
+                code = run_argv_stdin_devnull(cmd, text)
             except subprocess.TimeoutExpired:
                 return "Error: clipboard write timed out."
             if code != 0:
@@ -120,7 +95,7 @@ class ClipboardTool(BaseTool):
             return f"Copied {len(text)} characters to clipboard."
 
         try:
-            code, out, err = _run_cmd(cmd)
+            code, out, err = run_argv(cmd)
         except subprocess.TimeoutExpired:
             return "Error: clipboard read timed out."
         if code != 0:
@@ -157,7 +132,7 @@ class OpenTargetTool(BaseTool):
         if not raw_target:
             return "Error: target must not be empty."
 
-        binary = shutil.which("xdg-open")
+        binary = find_binary("xdg-open")
         if binary is None:
             return "Error: 'xdg-open' is not installed on this system."
 
@@ -171,12 +146,7 @@ class OpenTargetTool(BaseTool):
             resolved = str(path)
 
         try:
-            subprocess.Popen(
-                [binary, resolved],
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                start_new_session=True,
-            )
+            spawn_detached([binary, resolved])
         except OSError as exc:
             return f"Error launching xdg-open: {exc}"
         return f"Opened: {resolved}"
@@ -212,11 +182,14 @@ class BrightnessControlTool(BaseTool):
         if action not in ("get", "up", "down", "set"):
             return f"Error: unsupported brightness action '{action}'."
 
-        if not shutil.which("brightnessctl"):
+        if not find_binary("brightnessctl"):
             return "Error: 'brightnessctl' is not installed on this system."
 
         raw_val = kwargs.get("value")
-        value = int(raw_val) if raw_val is not None else None
+        try:
+            value = int(raw_val) if raw_val is not None else None
+        except (TypeError, ValueError):
+            return f"Error: invalid integer value '{raw_val}'."
 
         if action == "get":
             cmd = ["brightnessctl", "-m"]
@@ -231,7 +204,7 @@ class BrightnessControlTool(BaseTool):
             cmd = ["brightnessctl", "set", f"{pct}%"]
 
         try:
-            code, out, err = _run_cmd(cmd)
+            code, out, err = run_argv(cmd)
         except subprocess.TimeoutExpired:
             return f"Error: brightnessctl timed out on '{action}'."
         if code != 0:

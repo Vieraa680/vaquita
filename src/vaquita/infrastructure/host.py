@@ -40,7 +40,7 @@ def detect_host() -> HostInfo:
 
     try:
         user = getpass.getuser()
-    except Exception:
+    except (OSError, KeyError, ImportError, RuntimeError):
         user = os.getenv("USER", "unknown")
 
     return HostInfo(

@@ -1,8 +1,8 @@
-import shutil
 import subprocess
 from typing import Any
 
 from vaquita.core.providers import ToolDefinition
+from vaquita.infrastructure.process import find_binary, run_argv
 from vaquita.tools.base import BaseTool
 
 _PLAYERCTL_ACTIONS: dict[str, list[str]] = {
@@ -13,17 +13,6 @@ _PLAYERCTL_ACTIONS: dict[str, list[str]] = {
     "previous": ["playerctl", "previous"],
     "status": ["playerctl", "status"],
 }
-
-
-def _run_cmd(args: list[str], timeout: float = 5.0) -> tuple[int, str, str]:
-    proc = subprocess.run(
-        args,
-        capture_output=True,
-        text=True,
-        timeout=timeout,
-        check=False,
-    )
-    return proc.returncode, proc.stdout.strip(), proc.stderr.strip()
 
 
 class MediaControlTool(BaseTool):
@@ -58,20 +47,21 @@ class MediaControlTool(BaseTool):
         )
 
     def _run_playback(self, action: str) -> str:
-        if not shutil.which("playerctl"):
+        if not find_binary("playerctl"):
             return "Error: 'playerctl' is not installed on this system."
         try:
-            code, out, err = _run_cmd(_PLAYERCTL_ACTIONS[action])
+            code, out, err = run_argv(_PLAYERCTL_ACTIONS[action])
         except subprocess.TimeoutExpired:
             return f"Error: playerctl timed out on '{action}'."
+        clean_out = out.strip()
         if code != 0:
             return f"Error: {err or f'playerctl exited with code {code}'}"
-        return out or f"Media action '{action}' executed."
+        return clean_out or f"Media action '{action}' executed."
 
     def _run_volume(self, action: str, value: int | None) -> str:
         step = max(1, min(50, value if value is not None else 5))
 
-        if shutil.which("wpctl"):
+        if find_binary("wpctl"):
             if action == "volume_up":
                 cmd = ["wpctl", "set-volume", "@DEFAULT_AUDIO_SINK@", f"{step}%+"]
             elif action == "volume_down":
@@ -81,7 +71,7 @@ class MediaControlTool(BaseTool):
             else:
                 pct = max(0, min(100, value if value is not None else 50))
                 cmd = ["wpctl", "set-volume", "@DEFAULT_AUDIO_SINK@", f"{pct}%"]
-        elif shutil.which("pactl"):
+        elif find_binary("pactl"):
             if action == "volume_up":
                 cmd = ["pactl", "set-sink-volume", "@DEFAULT_SINK@", f"+{step}%"]
             elif action == "volume_down":
@@ -95,12 +85,13 @@ class MediaControlTool(BaseTool):
             return "Error: neither 'wpctl' nor 'pactl' is installed on this system."
 
         try:
-            code, out, err = _run_cmd(cmd)
+            code, out, err = run_argv(cmd)
         except subprocess.TimeoutExpired:
             return f"Error: volume command timed out on '{action}'."
+        clean_out = out.strip()
         if code != 0:
             return f"Error: {err or f'volume command exited with code {code}'}"
-        return out or f"Audio action '{action}' executed."
+        return clean_out or f"Audio action '{action}' executed."
 
     def execute(self, **kwargs: Any) -> str:
         action = str(kwargs.get("action", "")).strip().lower()
@@ -112,7 +103,10 @@ class MediaControlTool(BaseTool):
 
         if action in ("volume_up", "volume_down", "mute_toggle", "volume_set"):
             raw_val = kwargs.get("value")
-            value = int(raw_val) if raw_val is not None else None
+            try:
+                value = int(raw_val) if raw_val is not None else None
+            except (TypeError, ValueError):
+                return f"Error: invalid integer value '{raw_val}'."
             return self._run_volume(action, value)
 
         return f"Error: unsupported media action '{action}'."

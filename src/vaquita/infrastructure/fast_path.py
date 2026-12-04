@@ -270,32 +270,61 @@ def _read_local_ip() -> str:
         return "Sin conexión de red local."
 
 
-def _read_cpu_temp() -> str | None:
-    thermal_dir = Path("/sys/class/thermal")
-    if not thermal_dir.is_dir():
+def _read_hwmon_cpu_temp() -> tuple[str, float] | None:
+    hwmon_dir = Path("/sys/class/hwmon")
+    if not hwmon_dir.is_dir():
         return None
 
-    preferred: tuple[str, float] | None = None
+    preferred_names = ("k10temp", "coretemp", "zenpower", "cpu_thermal")
     fallback: tuple[str, float] | None = None
-    for zone in sorted(thermal_dir.glob("thermal_zone*")):
-        temp_file = zone / "temp"
+    for device in sorted(hwmon_dir.glob("hwmon*")):
+        name_file = device / "name"
+        if not name_file.is_file():
+            continue
+        try:
+            sensor_name = name_file.read_text(encoding="utf-8").strip()
+        except OSError:
+            continue
+        temp_file = device / "temp1_input"
         if not temp_file.is_file():
             continue
         try:
             temp_c = int(temp_file.read_text(encoding="utf-8").strip()) / 1000.0
-        except ValueError:
+        except (ValueError, OSError):
             continue
         if not (0.0 < temp_c < 130.0):
             continue
-        type_file = zone / "type"
-        zone_type = type_file.read_text(encoding="utf-8").strip() if type_file.is_file() else zone.name
-        if zone_type in ("x86_pkg_temp", "TCPU", "acpitz"):
-            preferred = (zone_type, temp_c)
-            break
+        if sensor_name in preferred_names:
+            return (sensor_name, temp_c)
         if fallback is None:
-            fallback = (zone_type, temp_c)
+            fallback = (sensor_name, temp_c)
+    return fallback
 
-    chosen = preferred or fallback
+
+def _read_cpu_temp() -> str | None:
+    thermal_dir = Path("/sys/class/thermal")
+    preferred: tuple[str, float] | None = None
+    fallback: tuple[str, float] | None = None
+    if thermal_dir.is_dir():
+        for zone in sorted(thermal_dir.glob("thermal_zone*")):
+            temp_file = zone / "temp"
+            if not temp_file.is_file():
+                continue
+            try:
+                temp_c = int(temp_file.read_text(encoding="utf-8").strip()) / 1000.0
+            except (ValueError, OSError):
+                continue
+            if not (0.0 < temp_c < 130.0):
+                continue
+            type_file = zone / "type"
+            zone_type = type_file.read_text(encoding="utf-8").strip() if type_file.is_file() else zone.name
+            if zone_type in ("x86_pkg_temp", "TCPU", "acpitz"):
+                preferred = (zone_type, temp_c)
+                break
+            if fallback is None:
+                fallback = (zone_type, temp_c)
+
+    chosen = preferred or _read_hwmon_cpu_temp() or fallback
     if chosen is None:
         return None
     return f"Temperatura CPU ({chosen[0]}): {chosen[1]:.1f}°C."

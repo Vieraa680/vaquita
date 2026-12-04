@@ -2,10 +2,13 @@ from collections.abc import Callable
 import os
 from pathlib import Path
 import re
+import stat
+import subprocess
 import tempfile
 from typing import Any
 
 from vaquita.core.providers import ToolDefinition
+from vaquita.infrastructure.process import find_binary
 from vaquita.tools.base import BaseTool
 
 _SKIP_DIRS = frozenset({".git", ".venv", "__pycache__", "node_modules", "target"})
@@ -40,11 +43,26 @@ def _is_protected_path(target: Path) -> bool:
     for protected in _PROTECTED_ROOTS:
         if resolved == protected or protected in resolved.parents:
             return True
+
+    home = Path.home().resolve(strict=False)
+    sensitive_user_paths = (
+        home / ".ssh",
+        home / ".gnupg",
+        home / ".config" / "vaquita" / ".env",
+        home / ".config" / "vaquita" / "daemon.token",
+    )
+    for sensitive in sensitive_user_paths:
+        if resolved == sensitive or sensitive in resolved.parents:
+            return True
     return False
 
 
 def _atomic_write_text(target: Path, content: str) -> None:
     target.parent.mkdir(parents=True, exist_ok=True)
+    existing_mode: int | None = None
+    if target.exists():
+        existing_mode = stat.S_IMODE(target.stat().st_mode)
+
     tmp_path: Path | None = None
     try:
         with tempfile.NamedTemporaryFile(
@@ -57,6 +75,12 @@ def _atomic_write_text(target: Path, content: str) -> None:
         ) as tmp:
             tmp_path = Path(tmp.name)
             tmp.write(content)
+        if existing_mode is not None:
+            os.chmod(tmp_path, existing_mode)
+        else:
+            current_umask = os.umask(0)
+            os.umask(current_umask)
+            os.chmod(tmp_path, 0o666 & ~current_umask)
         tmp_path.replace(target)
     except Exception:
         if tmp_path is not None:
@@ -174,6 +198,69 @@ class SearchFilesTool(BaseTool):
             },
         )
 
+    @staticmethod
+    def _search_with_ripgrep(
+        pattern: str,
+        root: Path,
+        max_results: int,
+    ) -> str | None:
+        rg_bin = find_binary("rg")
+        if rg_bin is None:
+            return None
+
+        cmd = [
+            rg_bin,
+            "--no-heading",
+            "--with-filename",
+            "--line-number",
+            "--color",
+            "never",
+            "--ignore-case",
+            "--max-filesize",
+            "2M",
+            "--glob",
+            "!.git",
+            "--glob",
+            "!.venv",
+            "--glob",
+            "!__pycache__",
+            "--glob",
+            "!node_modules",
+            "--glob",
+            "!target",
+            "--",
+            pattern,
+            ".",
+        ]
+        try:
+            proc = subprocess.run(
+                cmd,
+                cwd=root,
+                capture_output=True,
+                text=True,
+                timeout=10.0,
+                check=False,
+            )
+        except (OSError, subprocess.TimeoutExpired):
+            return None
+
+        if proc.returncode == 1:
+            return "No matches found."
+        if proc.returncode != 0:
+            return None
+
+        matches: list[str] = []
+        for raw_line in proc.stdout.splitlines():
+            clean = raw_line[2:] if raw_line.startswith("./") else raw_line
+            parts = clean.split(":", 2)
+            if len(parts) == 3:
+                matches.append(f"{parts[0]}:{parts[1]}: {parts[2].strip()}")
+            else:
+                matches.append(clean.strip())
+            if len(matches) >= max_results:
+                break
+        return "\n".join(matches) if matches else "No matches found."
+
     def execute(self, **kwargs: Any) -> str:
         pattern = str(kwargs.get("pattern", "")).strip()
         if not pattern:
@@ -188,6 +275,11 @@ class SearchFilesTool(BaseTool):
             max_results = max(1, min(100, int(kwargs.get("max_results") or 30)))
         except (TypeError, ValueError):
             return "Error: max_results must be an integer."
+
+        rg_result = self._search_with_ripgrep(pattern, root, max_results)
+        if rg_result is not None:
+            return rg_result
+
         try:
             regex = re.compile(pattern, re.IGNORECASE)
         except re.error:

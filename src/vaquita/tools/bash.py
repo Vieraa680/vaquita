@@ -1,5 +1,6 @@
 from collections.abc import Callable
 import re
+import shlex
 from typing import Any
 
 from vaquita.core.providers import ToolDefinition
@@ -7,11 +8,54 @@ from vaquita.infrastructure.shell import execute_command
 from vaquita.tools.base import BaseTool
 
 _CMD_PREFIX = r"(?:^|[;&|]\s*)(?:(?:sudo|doas|env|command)(?:\s+(?:-\S+|[A-Za-z_]\w*=\S+))*\s+)*"
+_WRAPPER_BINARIES = frozenset({"sudo", "doas", "env", "command", "nohup", "nice", "time"})
+_PROTECTED_RM_ROOTS = frozenset(
+    {
+        "/",
+        "/bin",
+        "/boot",
+        "/dev",
+        "/etc",
+        "/home",
+        "/lib",
+        "/lib64",
+        "/opt",
+        "/proc",
+        "/root",
+        "/run",
+        "/sbin",
+        "/sys",
+        "/tmp",
+        "/usr",
+        "/var",
+        ".",
+        "..",
+        "*",
+        ".*",
+        "~",
+        "$HOME",
+        "${HOME}",
+    }
+)
+_PROTECTED_RM_PREFIXES = (
+    "/bin/",
+    "/boot/",
+    "/dev/",
+    "/etc/",
+    "/lib/",
+    "/lib64/",
+    "/proc/",
+    "/root/",
+    "/sbin/",
+    "/sys/",
+    "/usr/",
+    "/var/",
+    "~/",
+    "$HOME/",
+    "${HOME}/",
+)
 
 _BLOCKED_PATTERNS = [
-    rf"{_CMD_PREFIX}rm\s+.*-(?:[a-zA-Z]*r[a-zA-Z]*f|[a-zA-Z]*f[a-zA-Z]*r)\s+.*(?:/(?:bin|boot|dev|etc|home|lib|opt|proc|root|run|sbin|sys|tmp|usr|var)?|\~|\$HOME|\.|\.\.|\*|\.\*)(?:\s|/|$|\*)",
-    rf"{_CMD_PREFIX}rm\s+(?:-[a-zA-Z]+\s+)*-(?:r|R|f)\b.*-(?:r|R|f)\b.*(?:/(?:bin|boot|dev|etc|home|lib|opt|proc|root|run|sbin|sys|tmp|usr|var)?|\~|\$HOME|\.|\.\.|\*|\.\*)(?:\s|/|$|\*)",
-    rf"{_CMD_PREFIX}rm\s+.*--(?:recursive.*--force|force.*--recursive)\b",
     rf"{_CMD_PREFIX}mkfs(?:\.\w+)?\b",
     rf"{_CMD_PREFIX}dd\s+if=.*of=/dev/",
     r"(?:>|>>)\s*/dev/(?:sd[a-z]\d*|nvme\d+n\d+(?:p\d+)?|vd[a-z]\d*|hd[a-z]\d*|xvd[a-z]\d*|mmcblk\d+(?:p\d+)?)\b",
@@ -21,30 +65,241 @@ _BLOCKED_PATTERNS = [
     rf"{_CMD_PREFIX}(?:shutdown|reboot|poweroff|init\s+0)\b",
 ]
 
-_MUTATING_PATTERNS = [
-    r"\b(rm|rmdir|unlink)\b",
-    r"\b(kill|pkill|killall)\b",
-    r"\bsystemctl\s+(start|stop|restart|reload|enable|disable|mask|unmask)\b",
-    r"\b(pacman|yay|paru|apt|apt-get|dnf|yum|zypper|pip|npm|cargo)\b",
-    r"\b(chmod|chown|chgrp)\b",
-    r"\b(mv|cp)\b",
-    r"\b(useradd|userdel|usermod|groupadd|groupdel)\b",
-    r"\b(iptables|ufw|firewall-cmd)\b",
-    r"\bgit\s+(reset|clean|checkout|revert)\b",
-    r"\btee\b",
-    r"(?:^|[^<])>(?:[^>]|$)",
-    r">>",
-    r"\bsed\s+.*-i\b",
-    r"\btruncate\b",
-]
-
-
+_MUTATING_BINARIES = frozenset(
+    {
+        "rm",
+        "rmdir",
+        "unlink",
+        "kill",
+        "pkill",
+        "killall",
+        "chmod",
+        "chown",
+        "chgrp",
+        "mv",
+        "cp",
+        "useradd",
+        "userdel",
+        "usermod",
+        "groupadd",
+        "groupdel",
+        "iptables",
+        "ufw",
+        "firewall-cmd",
+        "tee",
+        "truncate",
+    }
+)
+_SYSTEMCTL_MUTATING_ACTIONS = frozenset(
+    {"start", "stop", "restart", "reload", "enable", "disable", "mask", "unmask"}
+)
+_GIT_MUTATING_SUBCOMMANDS = frozenset({"reset", "clean", "checkout", "revert"})
+_READONLY_PKG_SUBCOMMANDS: dict[str, frozenset[str]] = {
+    "pip": frozenset({"list", "show", "freeze", "check", "debug", "help", "--version", "-V", "--help", "-h"}),
+    "pip3": frozenset({"list", "show", "freeze", "check", "debug", "help", "--version", "-V", "--help", "-h"}),
+    "npm": frozenset({"list", "ls", "view", "info", "search", "outdated", "audit", "help", "--version", "-v"}),
+    "cargo": frozenset({"check", "test", "clippy", "tree", "metadata", "doc", "help", "--version", "-V"}),
+    "apt": frozenset({"list", "show", "search", "policy", "depends", "rdepends", "help", "--version"}),
+    "apt-get": frozenset({"--version", "--help", "check"}),
+    "dnf": frozenset({"list", "info", "search", "check-update", "repolist", "--version"}),
+    "yum": frozenset({"list", "info", "search", "check-update", "repolist", "--version"}),
+    "zypper": frozenset({"list-updates", "info", "search", "repos", "lr", "--version"}),
+}
+_PKG_MANAGERS = frozenset({"pacman", "yay", "paru", *_READONLY_PKG_SUBCOMMANDS.keys()})
 _DEV_NULL_REDIRECT_RE = re.compile(r"(?:\d+|&)?>>?\s*/dev/null\b")
+_SHELL_SEP_TOKENS = frozenset({";", "&&", "||", "|", "&"})
+
+
+def _tokenize_shell_segments(command: str) -> list[list[str]]:
+    lexer = shlex.shlex(command, posix=True, punctuation_chars=";|&<>")
+    lexer.whitespace_split = True
+    try:
+        tokens = list(lexer)
+    except ValueError:
+        return [command.split()]
+
+    segments: list[list[str]] = []
+    current: list[str] = []
+    for tok in tokens:
+        if tok in _SHELL_SEP_TOKENS:
+            if current:
+                segments.append(current)
+                current = []
+        else:
+            current.append(tok)
+    if current:
+        segments.append(current)
+    return segments
+
+
+def _unwrap_command_tokens(tokens: list[str]) -> list[str]:
+    idx = 0
+    while idx < len(tokens):
+        tok = tokens[idx]
+        if tok in _WRAPPER_BINARIES:
+            idx += 1
+            while idx < len(tokens) and (tokens[idx].startswith("-") or "=" in tokens[idx]):
+                idx += 1
+            continue
+        if re.match(r"^[A-Za-z_]\w*=", tok):
+            idx += 1
+            continue
+        break
+    return tokens[idx:]
+
+
+def _is_dangerous_rm_target(target: str) -> bool:
+    cleaned = target.rstrip("/") or "/"
+    if cleaned in _PROTECTED_RM_ROOTS:
+        return True
+    if target.rstrip("/") == "/tmp" or target in ("/tmp/*", "/tmp/"):
+        return True
+    if target in ("/home/*", "/home/"):
+        return True
+    if any(target.startswith(prefix) for prefix in _PROTECTED_RM_PREFIXES):
+        return True
+    return False
+
+
+def _is_destructive_segment(tokens: list[str], depth: int = 0) -> bool:
+    if depth > 3 or not tokens:
+        return False
+
+    cmd = _unwrap_command_tokens(tokens)
+    if not cmd:
+        return False
+
+    binary = cmd[0].rsplit("/", 1)[-1]
+    args = cmd[1:]
+
+    if binary in ("bash", "sh", "zsh", "dash"):
+        for i, arg in enumerate(args):
+            if arg in ("-c", "-lc") and i + 1 < len(args):
+                if is_destructive_command(args[i + 1], _depth=depth + 1):
+                    return True
+
+    if binary == "rm":
+        has_recursive = False
+        has_force = False
+        targets: list[str] = []
+        after_double_dash = False
+        for arg in args:
+            if not after_double_dash and arg == "--":
+                after_double_dash = True
+                continue
+            if not after_double_dash and arg.startswith("--"):
+                if arg == "--recursive":
+                    has_recursive = True
+                elif arg == "--force":
+                    has_force = True
+                continue
+            if not after_double_dash and arg.startswith("-") and len(arg) > 1:
+                if "r" in arg or "R" in arg:
+                    has_recursive = True
+                if "f" in arg:
+                    has_force = True
+                continue
+            targets.append(arg)
+        if has_recursive and has_force:
+            if any(_is_dangerous_rm_target(t) for t in targets) or not targets:
+                return True
+
+    if binary == "find":
+        if "-delete" in args:
+            search_roots = [a for a in args if not a.startswith("-")]
+            if any(_is_dangerous_rm_target(r) for r in search_roots):
+                return True
+
+    return False
+
+
+def is_destructive_command(command: str, _depth: int = 0) -> bool:
+    normalized = command.strip()
+    if not normalized:
+        return False
+    for pattern in _BLOCKED_PATTERNS:
+        if re.search(pattern, normalized):
+            return True
+    for segment in _tokenize_shell_segments(normalized):
+        if _is_destructive_segment(segment, depth=_depth):
+            return True
+    return False
+
+
+def _has_file_redirection(command: str) -> bool:
+    cleaned = _DEV_NULL_REDIRECT_RE.sub("", command.strip())
+    lexer = shlex.shlex(cleaned, posix=True, punctuation_chars=";|&<>")
+    lexer.whitespace_split = True
+    try:
+        tokens = list(lexer)
+    except ValueError:
+        return bool(re.search(r"(?:^|[^<])>(?:[^>]|$)|>>", cleaned))
+
+    for i, tok in enumerate(tokens):
+        if tok in (">", ">>", "&>", "&>>"):
+            next_tok = tokens[i + 1] if i + 1 < len(tokens) else ""
+            if next_tok != "/dev/null":
+                return True
+        elif re.match(r"^\d+>>?$", tok):
+            next_tok = tokens[i + 1] if i + 1 < len(tokens) else ""
+            if next_tok != "/dev/null" and not next_tok.startswith("&"):
+                return True
+    return False
+
+
+def _is_pacman_readonly(args: list[str]) -> bool:
+    if not args:
+        return True
+    first = args[0]
+    if first in ("-V", "--version", "-h", "--help"):
+        return True
+    if first.startswith("-Q") or first.startswith("-F"):
+        return True
+    if first.startswith("-S") and any(flag in first[2:] for flag in ("s", "i", "l", "g")):
+        if not any(flag in first[2:] for flag in ("y", "u")):
+            return True
+    return False
 
 
 def is_mutating_command(command: str) -> bool:
-    normalized = _DEV_NULL_REDIRECT_RE.sub("", command.strip())
-    return any(re.search(p, normalized) for p in _MUTATING_PATTERNS)
+    stripped = command.strip()
+    if not stripped:
+        return False
+
+    if _has_file_redirection(stripped):
+        return True
+
+    for segment in _tokenize_shell_segments(stripped):
+        cmd = _unwrap_command_tokens(segment)
+        if not cmd:
+            continue
+        binary = cmd[0].rsplit("/", 1)[-1]
+        args = cmd[1:]
+
+        if binary in _MUTATING_BINARIES:
+            return True
+        if binary == "systemctl":
+            non_flags = [a for a in args if not a.startswith("-")]
+            if non_flags and non_flags[0] in _SYSTEMCTL_MUTATING_ACTIONS:
+                return True
+        if binary == "git":
+            non_flags = [a for a in args if not a.startswith("-")]
+            if non_flags and non_flags[0] in _GIT_MUTATING_SUBCOMMANDS:
+                return True
+        if binary == "sed":
+            if any(a == "-i" or a.startswith("-i") or a == "--in-place" for a in args):
+                return True
+        if binary in _PKG_MANAGERS:
+            if binary in ("pacman", "yay", "paru"):
+                if not _is_pacman_readonly(args):
+                    return True
+            else:
+                readonly = _READONLY_PKG_SUBCOMMANDS.get(binary, frozenset())
+                first_arg = args[0] if args else ""
+                if first_arg and first_arg not in readonly:
+                    return True
+
+    return False
 
 
 class BashTool(BaseTool):
@@ -78,11 +333,7 @@ class BashTool(BaseTool):
         )
 
     def _is_destructive(self, command: str) -> bool:
-        normalized = command.strip()
-        for pattern in _BLOCKED_PATTERNS:
-            if re.search(pattern, normalized):
-                return True
-        return False
+        return is_destructive_command(command)
 
     def _truncate(self, text: str) -> str:
         clean_text = text.strip()

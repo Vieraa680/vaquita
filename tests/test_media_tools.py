@@ -7,13 +7,13 @@ from vaquita.tools.media import MediaControlTool
 def test_media_control_playback_and_missing_binary() -> None:
     tool = MediaControlTool()
 
-    with patch("vaquita.tools.media.shutil.which", return_value=None):
+    with patch("vaquita.infrastructure.process.shutil.which", return_value=None):
         assert "playerctl" in tool.execute(action="play_pause")
 
     with (
-        patch("vaquita.tools.media.shutil.which", return_value="/usr/bin/playerctl"),
+        patch("vaquita.infrastructure.process.shutil.which", return_value="/usr/bin/playerctl"),
         patch(
-            "vaquita.tools.media.subprocess.run",
+            "vaquita.infrastructure.process.subprocess.run",
             return_value=CompletedProcess(["playerctl", "status"], 0, stdout="Playing\n", stderr=""),
         ) as mock_run,
     ):
@@ -25,11 +25,12 @@ def test_media_control_volume_wpctl_and_invalid_action() -> None:
     tool = MediaControlTool()
 
     assert tool.execute(action="unknown_cmd").startswith("Error:")
+    assert tool.execute(action="volume_set", value="fifty").startswith("Error:")
 
     with (
-        patch("vaquita.tools.media.shutil.which", side_effect=lambda name: "/usr/bin/wpctl" if name == "wpctl" else None),
+        patch("vaquita.infrastructure.process.shutil.which", side_effect=lambda name: "/usr/bin/wpctl" if name == "wpctl" else None),
         patch(
-            "vaquita.tools.media.subprocess.run",
+            "vaquita.infrastructure.process.subprocess.run",
             return_value=CompletedProcess([], 0, stdout="", stderr=""),
         ) as mock_run,
     ):
