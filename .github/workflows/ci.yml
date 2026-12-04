@@ -28,4 +28,22 @@ jobs:
         run: uv run pytest -q
 
       - name: Run mypy
-        run: uv run mypy src
+        run: uv run mypy src tests
+
+      - name: Verify package build
+        run: uv build
+
+  desktop-check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Linux Tauri system libraries
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf
+
+      - name: Check and lint Tauri crate
+        run: |
+          cargo check --manifest-path desktop/src-tauri/Cargo.toml
+          cargo clippy --manifest-path desktop/src-tauri/Cargo.toml -- -D warnings
