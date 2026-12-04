@@ -29,22 +29,30 @@ def _parse_tool_calls(raw_calls: list[dict[str, Any]]) -> list[ToolCall]:
         function_data = raw_call.get("function", {})
         call_name = str(function_data.get("name", ""))
         raw_arguments = function_data.get("arguments", "{}")
+        parse_error: str | None = None
         if isinstance(raw_arguments, str):
             try:
                 parsed = json.loads(raw_arguments)
-                arguments = parsed if isinstance(parsed, dict) else {}
-            except ValueError:
+                if isinstance(parsed, dict):
+                    arguments = parsed
+                else:
+                    arguments = {}
+                    parse_error = "Tool arguments must be a JSON object."
+            except ValueError as exc:
                 arguments = {}
+                parse_error = f"Malformed JSON arguments: {exc}"
         elif isinstance(raw_arguments, dict):
             arguments = raw_arguments
         else:
             arguments = {}
+            parse_error = "Tool arguments must be a JSON object."
 
         tool_calls.append(
             ToolCall(
                 name=call_name,
                 arguments=arguments,
                 call_id=raw_call.get("id") or f"call_{i}",
+                parse_error=parse_error,
             )
         )
     return tool_calls
@@ -90,6 +98,7 @@ class OpenAICompatibleProvider(BaseLLMProvider):
         retry_backoff_seconds: float = 0.25,
         sleep_fn: Callable[[float], None] = time.sleep,
         session: requests.Session | None = None,
+        include_stream_options: bool = True,
     ) -> None:
         resolved_key = api_key if api_key is not None else (os.getenv("GROQ_API_KEY") or os.getenv("OPENAI_API_KEY") or "")
         if require_api_key and not resolved_key:
@@ -111,6 +120,7 @@ class OpenAICompatibleProvider(BaseLLMProvider):
         self.retry_backoff_seconds = max(0.0, retry_backoff_seconds)
         self._sleep_fn = sleep_fn
         self._session = session or requests.Session()
+        self._include_stream_options = include_stream_options
 
     def close(self) -> None:
         self._session.close()
@@ -176,7 +186,8 @@ class OpenAICompatibleProvider(BaseLLMProvider):
             payload["repeat_penalty"] = self.repeat_penalty
         if stream:
             payload["stream"] = True
-            payload["stream_options"] = {"include_usage": True}
+            if self._include_stream_options:
+                payload["stream_options"] = {"include_usage": True}
 
         if tools:
             payload["tools"] = [
@@ -306,11 +317,23 @@ class OpenAICompatibleProvider(BaseLLMProvider):
         on_token: Callable[[str], None] | None = None,
     ) -> LLMResponse:
         endpoint = f"{self.base_url}/chat/completions"
-        response = self._post_with_retry(
-            endpoint,
-            self._build_payload(messages, tools=tools, stream=True),
-            stream=True,
-        )
+        try:
+            response = self._post_with_retry(
+                endpoint,
+                self._build_payload(messages, tools=tools, stream=True),
+                stream=True,
+            )
+        except ProviderError as exc:
+            err_lower = str(exc).lower()
+            if self._include_stream_options and "(400)" in err_lower and "stream_options" in err_lower:
+                self._include_stream_options = False
+                response = self._post_with_retry(
+                    endpoint,
+                    self._build_payload(messages, tools=tools, stream=True),
+                    stream=True,
+                )
+            else:
+                raise
 
         text_parts: list[str] = []
         accumulated_calls: dict[int, dict[str, Any]] = {}

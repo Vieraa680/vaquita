@@ -8,6 +8,7 @@ class ToolCall:
     name: str
     arguments: dict[str, Any]
     call_id: str | None = None
+    parse_error: str | None = None
 
 
 @dataclass(frozen=True)
@@ -88,6 +89,12 @@ class FallbackProvider:
         self.primary = primary
         self.fallback = fallback
         self._on_fallback = on_fallback
+
+    def close(self) -> None:
+        for provider in (self.primary, self.fallback):
+            close_fn = getattr(provider, "close", None)
+            if callable(close_fn):
+                close_fn()
 
     def generate(
         self,

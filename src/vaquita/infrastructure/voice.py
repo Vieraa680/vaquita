@@ -1,3 +1,4 @@
+from collections.abc import Callable
 import io
 import json
 import os
@@ -6,6 +7,7 @@ import re
 import shutil
 import subprocess
 import tempfile
+import time
 import wave
 
 import requests
@@ -18,6 +20,8 @@ from vaquita.core.voice import (
     SpeechSynthesisError,
     TranscriptionError,
 )
+
+_RETRYABLE_TRANSCRIPTION_STATUS = frozenset({429, 502, 503, 504})
 
 
 class LocalAudioRecorder(BaseAudioRecorder):
@@ -98,6 +102,10 @@ class GroqAudioTranscriber(BaseAudioTranscriber):
         base_url: str | None = None,
         language: str | None = None,
         timeout_seconds: float = 30.0,
+        max_retries: int = 2,
+        retry_backoff_seconds: float = 0.25,
+        sleep_fn: Callable[[float], None] = time.sleep,
+        session: requests.Session | None = None,
     ) -> None:
         resolved_key = api_key or os.getenv("GROQ_API_KEY")
         if not resolved_key:
@@ -109,6 +117,13 @@ class GroqAudioTranscriber(BaseAudioTranscriber):
         self.endpoint: str = f"{resolved_base}/audio/transcriptions"
         self.language: str | None = language or os.getenv("VAQUITA_VOICE_LANG")
         self.timeout_seconds = timeout_seconds
+        self.max_retries = max(0, max_retries)
+        self.retry_backoff_seconds = max(0.0, retry_backoff_seconds)
+        self._sleep_fn = sleep_fn
+        self._session = session or requests.Session()
+
+    def close(self) -> None:
+        self._session.close()
 
     def transcribe(self, audio_bytes: bytes, mime_type: str = "audio/wav") -> str:
         if not audio_bytes:
@@ -123,28 +138,45 @@ class GroqAudioTranscriber(BaseAudioTranscriber):
         if self.language:
             data["language"] = self.language
 
+        response: requests.Response | None = None
+        for attempt in range(self.max_retries + 1):
+            try:
+                response = self._session.post(
+                    self.endpoint,
+                    headers={"Authorization": f"Bearer {self.api_key}"},
+                    files={"file": (f"audio.{ext}", audio_bytes, mime_type)},
+                    data=data,
+                    timeout=self.timeout_seconds,
+                )
+            except (requests.ConnectionError, requests.Timeout) as exc:
+                if attempt < self.max_retries:
+                    self._sleep_fn(self.retry_backoff_seconds * (2**attempt))
+                    continue
+                raise TranscriptionError(f"Groq transcription request failed: {exc}") from exc
+            except requests.RequestException as exc:
+                raise TranscriptionError(f"Groq transcription request failed: {exc}") from exc
+
+            if response.status_code in _RETRYABLE_TRANSCRIPTION_STATUS and attempt < self.max_retries:
+                response.close()
+                self._sleep_fn(self.retry_backoff_seconds * (2**attempt))
+                continue
+            break
+
+        assert response is not None
         try:
-            response = requests.post(
-                self.endpoint,
-                headers={"Authorization": f"Bearer {self.api_key}"},
-                files={"file": (f"audio.{ext}", audio_bytes, mime_type)},
-                data=data,
-                timeout=self.timeout_seconds,
-            )
-        except requests.RequestException as exc:
-            raise TranscriptionError(f"Groq transcription request failed: {exc}") from exc
+            if response.status_code >= 400:
+                raise TranscriptionError(
+                    f"Groq transcription API error ({response.status_code}): {response.text}"
+                )
 
-        if response.status_code >= 400:
-            raise TranscriptionError(
-                f"Groq transcription API error ({response.status_code}): {response.text}"
-            )
+            try:
+                payload = response.json()
+            except ValueError as exc:
+                raise TranscriptionError(f"Invalid JSON from Groq transcription API: {exc}") from exc
 
-        try:
-            payload = response.json()
-        except ValueError as exc:
-            raise TranscriptionError(f"Invalid JSON from Groq transcription API: {exc}") from exc
-
-        return str(payload.get("text", "")).strip()
+            return str(payload.get("text", "")).strip()
+        finally:
+            response.close()
 
 
 class VoskAudioTranscriber(BaseAudioTranscriber):

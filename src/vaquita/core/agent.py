@@ -1,5 +1,8 @@
 from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager
+import json
+import sqlite3
+import subprocess
 import time
 
 from vaquita.core.fast_path import BaseFastPath
@@ -373,6 +376,7 @@ class VaquitaAgent:
                         name=tc.name,
                         arguments=tc.arguments,
                         call_id=tc.call_id or f"call_{iteration}_{idx}",
+                        parse_error=tc.parse_error,
                     )
                     for idx, tc in enumerate(response.tool_calls)
                 ]
@@ -395,10 +399,21 @@ class VaquitaAgent:
                     tool = self._tools_map.get(call.name)
                     if tool is None:
                         result_content = f"Error: Tool '{call.name}' is not registered."
+                    elif call.parse_error:
+                        result_content = (
+                            f"Error: Invalid arguments for tool '{call.name}': {call.parse_error}"
+                        )
                     else:
                         try:
                             result_content = tool.execute(**call.arguments)
-                        except (TypeError, ValueError, OSError) as exc:
+                        except (
+                            TypeError,
+                            ValueError,
+                            OSError,
+                            sqlite3.Error,
+                            subprocess.TimeoutExpired,
+                            json.JSONDecodeError,
+                        ) as exc:
                             result_content = f"Error executing tool '{call.name}': {exc}"
 
                     self._history.append(
