@@ -72,11 +72,12 @@ def test_groq_audio_transcriber_success() -> None:
     mock_resp.status_code = 200
     mock_resp.json.return_value = {"text": "  hola vaquita qué hora es  "}
 
-    transcriber = GroqAudioTranscriber(api_key="test-key")
-    with patch("vaquita.infrastructure.voice.requests.post", return_value=mock_resp) as mock_post:
+    transcriber = GroqAudioTranscriber(api_key="test-key", sleep_fn=lambda _: None)
+    with patch.object(transcriber._session, "post", return_value=mock_resp) as mock_post:
         result = transcriber.transcribe(b"fake_audio_bytes")
         assert result == "hola vaquita qué hora es"
         assert mock_post.called
+        mock_resp.close.assert_called_once()
 
 
 def test_groq_audio_transcriber_api_error() -> None:
@@ -84,10 +85,11 @@ def test_groq_audio_transcriber_api_error() -> None:
     mock_resp.status_code = 429
     mock_resp.text = "rate limit exceeded"
 
-    transcriber = GroqAudioTranscriber(api_key="test-key")
-    with patch("vaquita.infrastructure.voice.requests.post", return_value=mock_resp):
+    transcriber = GroqAudioTranscriber(api_key="test-key", max_retries=0, sleep_fn=lambda _: None)
+    with patch.object(transcriber._session, "post", return_value=mock_resp):
         with pytest.raises(TranscriptionError, match="429"):
             transcriber.transcribe(b"fake_audio_bytes")
+        mock_resp.close.assert_called_once()
 
 
 def test_groq_audio_transcriber_empty_bytes() -> None:
