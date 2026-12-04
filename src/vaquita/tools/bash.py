@@ -7,7 +7,7 @@ from vaquita.core.providers import ToolDefinition
 from vaquita.infrastructure.shell import execute_command
 from vaquita.tools.base import BaseTool
 
-_CMD_PREFIX = r"(?:^|[;&|]\s*)(?:(?:sudo|doas|env|command)(?:\s+(?:-\S+|[A-Za-z_]\w*=\S+))*\s+)*"
+_CMD_PREFIX = r"(?:^|[;&|\n]\s*)(?:(?:sudo|doas|env|command)(?:\s+(?:-\S+|[A-Za-z_]\w*=\S+))*\s+)*"
 _WRAPPER_BINARIES = frozenset({"sudo", "doas", "env", "command", "nohup", "nice", "time"})
 _PROTECTED_RM_ROOTS = frozenset(
     {
@@ -93,7 +93,11 @@ _MUTATING_BINARIES = frozenset(
 _SYSTEMCTL_MUTATING_ACTIONS = frozenset(
     {"start", "stop", "restart", "reload", "enable", "disable", "mask", "unmask"}
 )
-_GIT_MUTATING_SUBCOMMANDS = frozenset({"reset", "clean", "checkout", "revert"})
+_GIT_MUTATING_SUBCOMMANDS = frozenset(
+    {"reset", "clean", "checkout", "revert", "push", "rebase", "merge", "commit", "stash"}
+)
+_GIT_BRANCH_MUTATING_FLAGS = frozenset({"-d", "-D", "--delete", "-m", "-M", "-c", "-C", "--move", "--copy"})
+_XARGS_VALUE_FLAGS = frozenset({"-I", "-L", "-n", "-P", "-s", "-d", "-E", "-a", "--max-args", "--max-procs", "--replace", "--delimiter", "--arg-file"})
 _READONLY_PKG_SUBCOMMANDS: dict[str, frozenset[str]] = {
     "pip": frozenset({"list", "show", "freeze", "check", "debug", "help", "--version", "-V", "--help", "-h"}),
     "pip3": frozenset({"list", "show", "freeze", "check", "debug", "help", "--version", "-V", "--help", "-h"}),
@@ -110,25 +114,142 @@ _DEV_NULL_REDIRECT_RE = re.compile(r"(?:\d+|&)?>>?\s*/dev/null\b")
 _SHELL_SEP_TOKENS = frozenset({";", "&&", "||", "|", "&"})
 
 
-def _tokenize_shell_segments(command: str) -> list[list[str]]:
-    lexer = shlex.shlex(command, posix=True, punctuation_chars=";|&<>")
-    lexer.whitespace_split = True
-    try:
-        tokens = list(lexer)
-    except ValueError:
-        return [command.split()]
+def _split_unquoted_lines(command: str) -> list[str]:
+    lines: list[str] = []
+    buf: list[str] = []
+    in_single = False
+    in_double = False
+    escaped = False
 
+    for ch in command:
+        if escaped:
+            if ch != "\n":
+                buf.append("\\")
+                buf.append(ch)
+            escaped = False
+            continue
+        if ch == "\\" and not in_single:
+            escaped = True
+            continue
+        if ch == "'" and not in_double:
+            in_single = not in_single
+            buf.append(ch)
+            continue
+        if ch == '"' and not in_single:
+            in_double = not in_double
+            buf.append(ch)
+            continue
+        if ch == "\n" and not in_single and not in_double:
+            part = "".join(buf).strip()
+            if part:
+                lines.append(part)
+            buf = []
+            continue
+        buf.append(ch)
+
+    if escaped:
+        buf.append("\\")
+    tail = "".join(buf).strip()
+    if tail:
+        lines.append(tail)
+    return lines
+
+
+def _extract_command_substitutions(command: str) -> list[str]:
+    extracted: list[str] = []
+    n = len(command)
+    i = 0
+    in_single = False
+    in_double = False
+
+    while i < n:
+        ch = command[i]
+        if ch == "\\" and not in_single:
+            i += 2
+            continue
+        if ch == "'" and not in_double:
+            in_single = not in_single
+            i += 1
+            continue
+        if ch == '"' and not in_single:
+            in_double = not in_double
+            i += 1
+            continue
+        if not in_single and ch == "$" and i + 1 < n and command[i + 1] == "(":
+            if i + 2 < n and command[i + 2] == "(":
+                i += 3
+                continue
+            start = i + 2
+            depth = 1
+            j = start
+            sub_single = False
+            sub_double = False
+            while j < n and depth > 0:
+                c = command[j]
+                if c == "\\" and not sub_single:
+                    j += 2
+                    continue
+                if c == "'" and not sub_double:
+                    sub_single = not sub_single
+                elif c == '"' and not sub_single:
+                    sub_double = not sub_double
+                elif not sub_single and not sub_double:
+                    if c == "(":
+                        depth += 1
+                    elif c == ")":
+                        depth -= 1
+                j += 1
+            if depth == 0:
+                inner = command[start : j - 1].strip()
+                if inner:
+                    extracted.append(inner)
+                i = j
+                continue
+        if not in_single and ch == "`":
+            start = i + 1
+            j = start
+            while j < n:
+                if command[j] == "\\":
+                    j += 2
+                    continue
+                if command[j] == "`":
+                    inner = command[start:j].strip()
+                    if inner:
+                        extracted.append(inner)
+                    i = j + 1
+                    break
+                j += 1
+            else:
+                i += 1
+            continue
+        i += 1
+
+    return extracted
+
+
+def _tokenize_shell_segments(command: str) -> list[list[str]]:
     segments: list[list[str]] = []
-    current: list[str] = []
-    for tok in tokens:
-        if tok in _SHELL_SEP_TOKENS:
-            if current:
-                segments.append(current)
-                current = []
-        else:
-            current.append(tok)
-    if current:
-        segments.append(current)
+    for line in _split_unquoted_lines(command):
+        lexer = shlex.shlex(line, posix=True, punctuation_chars=";|&<>")
+        lexer.whitespace_split = True
+        try:
+            tokens = list(lexer)
+        except ValueError:
+            parts = line.split()
+            if parts:
+                segments.append(parts)
+            continue
+
+        current: list[str] = []
+        for tok in tokens:
+            if tok in _SHELL_SEP_TOKENS:
+                if current:
+                    segments.append(current)
+                    current = []
+            else:
+                current.append(tok)
+        if current:
+            segments.append(current)
     return segments
 
 
@@ -146,6 +267,23 @@ def _unwrap_command_tokens(tokens: list[str]) -> list[str]:
             continue
         break
     return tokens[idx:]
+
+
+def _unwrap_xargs_command(args: list[str]) -> list[str]:
+    idx = 0
+    while idx < len(args):
+        tok = args[idx]
+        if tok == "--":
+            idx += 1
+            break
+        if tok in _XARGS_VALUE_FLAGS:
+            idx += 2
+            continue
+        if tok.startswith("-"):
+            idx += 1
+            continue
+        break
+    return args[idx:]
 
 
 def _is_dangerous_rm_target(target: str) -> bool:
@@ -178,6 +316,11 @@ def _is_destructive_segment(tokens: list[str], depth: int = 0) -> bool:
                 if is_destructive_command(args[i + 1], _depth=depth + 1):
                     return True
 
+    if binary == "xargs":
+        delegated = _unwrap_xargs_command(args)
+        if delegated and _is_destructive_segment(delegated, depth=depth + 1):
+            return True
+
     if binary == "rm":
         has_recursive = False
         has_force = False
@@ -200,8 +343,8 @@ def _is_destructive_segment(tokens: list[str], depth: int = 0) -> bool:
                     has_force = True
                 continue
             targets.append(arg)
-        if has_recursive and has_force:
-            if any(_is_dangerous_rm_target(t) for t in targets) or not targets:
+        if has_recursive:
+            if any(_is_dangerous_rm_target(t) for t in targets) or (has_force and not targets):
                 return True
 
     if binary == "find":
@@ -214,14 +357,19 @@ def _is_destructive_segment(tokens: list[str], depth: int = 0) -> bool:
 
 
 def is_destructive_command(command: str, _depth: int = 0) -> bool:
+    if _depth > 3:
+        return False
     normalized = command.strip()
     if not normalized:
         return False
     for pattern in _BLOCKED_PATTERNS:
-        if re.search(pattern, normalized):
+        if re.search(pattern, normalized, re.MULTILINE):
             return True
     for segment in _tokenize_shell_segments(normalized):
         if _is_destructive_segment(segment, depth=_depth):
+            return True
+    for subcmd in _extract_command_substitutions(normalized):
+        if is_destructive_command(subcmd, _depth=_depth + 1):
             return True
     return False
 
@@ -261,7 +409,56 @@ def _is_pacman_readonly(args: list[str]) -> bool:
     return False
 
 
-def is_mutating_command(command: str) -> bool:
+def _is_mutating_segment(segment: list[str], depth: int = 0) -> bool:
+    if depth > 3 or not segment:
+        return False
+    cmd = _unwrap_command_tokens(segment)
+    if not cmd:
+        return False
+    binary = cmd[0].rsplit("/", 1)[-1]
+    args = cmd[1:]
+
+    if binary in _MUTATING_BINARIES:
+        return True
+    if binary in ("bash", "sh", "zsh", "dash"):
+        for i, arg in enumerate(args):
+            if arg in ("-c", "-lc") and i + 1 < len(args):
+                if is_mutating_command(args[i + 1], _depth=depth + 1):
+                    return True
+    if binary == "xargs":
+        delegated = _unwrap_xargs_command(args)
+        if delegated and _is_mutating_segment(delegated, depth=depth + 1):
+            return True
+    if binary == "systemctl":
+        non_flags = [a for a in args if not a.startswith("-")]
+        if non_flags and non_flags[0] in _SYSTEMCTL_MUTATING_ACTIONS:
+            return True
+    if binary == "git":
+        non_flags = [a for a in args if not a.startswith("-")]
+        if non_flags and non_flags[0] in _GIT_MUTATING_SUBCOMMANDS:
+            return True
+        if non_flags and non_flags[0] == "branch":
+            if any(a in _GIT_BRANCH_MUTATING_FLAGS for a in args):
+                return True
+    if binary == "sed":
+        if any(a == "-i" or a.startswith("-i") or a == "--in-place" for a in args):
+            return True
+    if binary in _PKG_MANAGERS:
+        if binary in ("pacman", "yay", "paru"):
+            if not _is_pacman_readonly(args):
+                return True
+        else:
+            readonly = _READONLY_PKG_SUBCOMMANDS.get(binary, frozenset())
+            first_arg = args[0] if args else ""
+            if first_arg and first_arg not in readonly:
+                return True
+
+    return False
+
+
+def is_mutating_command(command: str, _depth: int = 0) -> bool:
+    if _depth > 3:
+        return False
     stripped = command.strip()
     if not stripped:
         return False
@@ -270,34 +467,12 @@ def is_mutating_command(command: str) -> bool:
         return True
 
     for segment in _tokenize_shell_segments(stripped):
-        cmd = _unwrap_command_tokens(segment)
-        if not cmd:
-            continue
-        binary = cmd[0].rsplit("/", 1)[-1]
-        args = cmd[1:]
-
-        if binary in _MUTATING_BINARIES:
+        if _is_mutating_segment(segment, depth=_depth):
             return True
-        if binary == "systemctl":
-            non_flags = [a for a in args if not a.startswith("-")]
-            if non_flags and non_flags[0] in _SYSTEMCTL_MUTATING_ACTIONS:
-                return True
-        if binary == "git":
-            non_flags = [a for a in args if not a.startswith("-")]
-            if non_flags and non_flags[0] in _GIT_MUTATING_SUBCOMMANDS:
-                return True
-        if binary == "sed":
-            if any(a == "-i" or a.startswith("-i") or a == "--in-place" for a in args):
-                return True
-        if binary in _PKG_MANAGERS:
-            if binary in ("pacman", "yay", "paru"):
-                if not _is_pacman_readonly(args):
-                    return True
-            else:
-                readonly = _READONLY_PKG_SUBCOMMANDS.get(binary, frozenset())
-                first_arg = args[0] if args else ""
-                if first_arg and first_arg not in readonly:
-                    return True
+
+    for subcmd in _extract_command_substitutions(stripped):
+        if is_mutating_command(subcmd, _depth=_depth + 1):
+            return True
 
     return False
 

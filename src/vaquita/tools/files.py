@@ -36,13 +36,11 @@ def _is_binary_file(path: Path) -> bool:
     return b"\x00" in sample
 
 
-def _is_protected_path(target: Path) -> bool:
-    resolved = target.expanduser().resolve(strict=False)
-    if resolved == Path("/"):
+def _is_sensitive_secret_path(target: Path) -> bool:
+    expanded = target.expanduser()
+    resolved = expanded.resolve(strict=False)
+    if resolved.parent.parent == Path("/proc") and resolved.name == "environ":
         return True
-    for protected in _PROTECTED_ROOTS:
-        if resolved == protected or protected in resolved.parents:
-            return True
 
     home = Path.home().resolve(strict=False)
     sensitive_user_paths = (
@@ -55,6 +53,16 @@ def _is_protected_path(target: Path) -> bool:
         if resolved == sensitive or sensitive in resolved.parents:
             return True
     return False
+
+
+def _is_protected_path(target: Path) -> bool:
+    resolved = target.expanduser().resolve(strict=False)
+    if resolved == Path("/"):
+        return True
+    for protected in _PROTECTED_ROOTS:
+        if resolved == protected or protected in resolved.parents:
+            return True
+    return _is_sensitive_secret_path(target)
 
 
 def _atomic_write_text(target: Path, content: str) -> None:
@@ -122,6 +130,8 @@ class ReadFileTool(BaseTool):
             return "Error: path must not be empty."
 
         target = Path(raw_path).expanduser()
+        if _is_sensitive_secret_path(target):
+            return f"Execution blocked: refusing to read sensitive path '{raw_path}'."
         if not target.exists():
             return f"Error: file '{raw_path}' does not exist."
         if not target.is_file():
@@ -228,6 +238,12 @@ class SearchFilesTool(BaseTool):
             "!node_modules",
             "--glob",
             "!target",
+            "--glob",
+            "!.ssh",
+            "--glob",
+            "!.gnupg",
+            "--glob",
+            "!daemon.token",
             "--",
             pattern,
             ".",
@@ -254,6 +270,8 @@ class SearchFilesTool(BaseTool):
             clean = raw_line[2:] if raw_line.startswith("./") else raw_line
             parts = clean.split(":", 2)
             if len(parts) == 3:
+                if _is_sensitive_secret_path(root / parts[0]):
+                    continue
                 matches.append(f"{parts[0]}:{parts[1]}: {parts[2].strip()}")
             else:
                 matches.append(clean.strip())
@@ -268,6 +286,8 @@ class SearchFilesTool(BaseTool):
 
         raw_dir = str(kwargs.get("directory") or ".").strip()
         root = Path(raw_dir).expanduser()
+        if _is_sensitive_secret_path(root):
+            return f"Execution blocked: refusing to search sensitive path '{raw_dir}'."
         if not root.is_dir():
             return f"Error: '{raw_dir}' is not a directory."
 
@@ -287,11 +307,17 @@ class SearchFilesTool(BaseTool):
 
         matches: list[str] = []
         for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
-            dirnames[:] = sorted(d for d in dirnames if d not in _SKIP_DIRS)
             current_dir = Path(dirpath)
+            dirnames[:] = sorted(
+                d
+                for d in dirnames
+                if d not in _SKIP_DIRS and not _is_sensitive_secret_path(current_dir / d)
+            )
             for filename in sorted(filenames):
                 path = current_dir / filename
                 try:
+                    if _is_sensitive_secret_path(path):
+                        continue
                     if not path.is_file() or path.stat().st_size > _MAX_SEARCH_FILE_BYTES:
                         continue
                     if _is_binary_file(path):
