@@ -3,12 +3,15 @@ from collections import OrderedDict
 from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass
+import hmac
 from http import HTTPStatus
 import http.server
-import importlib.metadata
 import json
 import os
+from pathlib import Path
 import re
+import secrets
+import tempfile
 import threading
 import time
 from typing import Any
@@ -17,16 +20,18 @@ import uuid
 
 from vaquita.core.agent import VaquitaAgent
 from vaquita.core.notifications import BaseNotifier
-from vaquita.core.providers import ProviderError, ToolCall
+from vaquita.core.providers import ProviderError, TokenUsage, ToolCall
+from vaquita.core.router import IntentRoute, TeachableIntentRouter
 from vaquita.core.voice import (
     BaseAudioRecorder,
     BaseAudioTranscriber,
     VoiceError,
 )
 from vaquita.factory import create_audio_recorder, create_notifier, create_transcriber
+from vaquita.infrastructure.reminders import BaseReminderStore, ReminderScheduler
 from vaquita.memory.base import BaseProfileStore
-from vaquita.neural.router import NeuralIntentRouter
-from vaquita.tools.reminders import BaseReminderStore, ReminderScheduler
+from vaquita.memory.sessions import BaseSessionStore
+from vaquita.version import get_package_version as get_package_version
 
 _MAX_JSON_BODY_BYTES = 1 * 1024 * 1024
 _MAX_VOICE_BODY_BYTES = 10 * 1024 * 1024
@@ -34,13 +39,75 @@ _LOCAL_ORIGIN_RE = re.compile(
     r"^https?://(?:localhost|127\.0\.0\.1|tauri\.localhost)(?::\d+)?$"
 )
 _DEFAULT_ALLOWED_ORIGINS = frozenset({"tauri://localhost", "https://tauri.localhost"})
+DEFAULT_DAEMON_TOKEN_PATH = Path.home() / ".config" / "vaquita" / "daemon.token"
 
 
-def get_package_version() -> str:
+def read_daemon_token(token_path: Path | None = None) -> str | None:
+    env_token = os.getenv("VAQUITA_DAEMON_TOKEN", "").strip()
+    if env_token:
+        return env_token
+    path = token_path if token_path is not None else DEFAULT_DAEMON_TOKEN_PATH
     try:
-        return importlib.metadata.version("vaquita")
-    except importlib.metadata.PackageNotFoundError:
-        return "0.5.2"
+        if path.is_file():
+            token = path.read_text(encoding="utf-8").strip()
+            if token:
+                return token
+    except OSError:
+        return None
+    return None
+
+
+def ensure_daemon_token(token_path: Path | None = None) -> str:
+    existing = read_daemon_token(token_path=token_path)
+    if existing:
+        return existing
+
+    path = token_path if token_path is not None else DEFAULT_DAEMON_TOKEN_PATH
+    path.parent.mkdir(parents=True, exist_ok=True)
+    token = secrets.token_urlsafe(32)
+    tmp_path: Path | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            dir=path.parent,
+            prefix=f".{path.name}.",
+            suffix=".tmp",
+            delete=False,
+        ) as tmp:
+            tmp_path = Path(tmp.name)
+            tmp.write(token + "\n")
+        os.chmod(tmp_path, 0o600)
+        tmp_path.replace(path)
+    except Exception:
+        if tmp_path is not None:
+            tmp_path.unlink(missing_ok=True)
+        raise
+    return token
+
+
+def _format_intent_data(route: IntentRoute | None) -> dict[str, Any]:
+    return {
+        "label": route.intent if route else "unknown",
+        "confidence": route.confidence if route else 0.0,
+        "is_confident": route.is_confident if route else False,
+    }
+
+
+def _extract_turn_telemetry(agent: VaquitaAgent) -> tuple[TokenUsage, float]:
+    raw_usage = getattr(agent, "last_turn_usage", None)
+    usage = raw_usage if isinstance(raw_usage, TokenUsage) else TokenUsage()
+    raw_latency = getattr(agent, "last_turn_latency_ms", 0.0)
+    latency_ms = float(raw_latency) if isinstance(raw_latency, (int, float)) else 0.0
+    return usage, latency_ms
+
+
+def _format_usage_dict(usage: TokenUsage) -> dict[str, int]:
+    return {
+        "prompt_tokens": usage.prompt_tokens,
+        "completion_tokens": usage.completion_tokens,
+        "total_tokens": usage.total_tokens,
+    }
 
 
 def _parse_allowed_origins(allowed_origins: Sequence[str] | None = None) -> frozenset[str]:
@@ -149,12 +216,16 @@ class VaquitaHTTPServer(http.server.ThreadingHTTPServer):
         reminder_store: BaseReminderStore | None = None,
         confirmation_broker: ConfirmationBroker | None = None,
         max_sessions: int = 16,
+        auth_token: str | None = None,
+        session_store: BaseSessionStore | None = None,
     ) -> None:
         super().__init__(server_address, request_handler_class)
         self.started_version = get_package_version()
         self.started_at = time.monotonic()
         self.agent_factory = agent_factory
+        self.session_store = session_store
         self.agent = agent_factory()
+        self._hydrate_agent(self.agent, "default")
         self.agent_lock = threading.Lock()
         self._ephemeral_agent: VaquitaAgent | None = None
         self._ephemeral_lock = threading.Lock()
@@ -163,6 +234,9 @@ class VaquitaHTTPServer(http.server.ThreadingHTTPServer):
         self._sessions: OrderedDict[str, tuple[VaquitaAgent, threading.Lock]] = OrderedDict(
             {"default": (self.agent, self.agent_lock)}
         )
+        self._telemetry_lock = threading.Lock()
+        self._total_requests = 0
+        self._cumulative_usage = TokenUsage()
         self.profile_store = profile_store
         self.transcriber = transcriber or create_transcriber()
         self.recorder = recorder or create_audio_recorder()
@@ -170,6 +244,96 @@ class VaquitaHTTPServer(http.server.ThreadingHTTPServer):
         self.allowed_origins = _parse_allowed_origins(allowed_origins)
         self.reminder_store = reminder_store
         self.confirmation_broker = confirmation_broker or ConfirmationBroker()
+        self.auth_token = auth_token.strip() if auth_token and auth_token.strip() else None
+
+    def _hydrate_agent(self, agent: VaquitaAgent, session_id: str) -> None:
+        if self.session_store is None or not hasattr(agent, "restore_history"):
+            return
+        saved = self.session_store.load_messages(session_id)
+        if saved:
+            agent.restore_history(saved)
+
+    def persist_session(self, session_id: str, agent: VaquitaAgent) -> None:
+        if self.session_store is None:
+            return
+        history = getattr(agent, "history", None)
+        if isinstance(history, list):
+            self.session_store.save_messages(session_id, history)
+
+    def delete_session(self, session_id: str) -> bool:
+        key = _normalize_session_id(session_id)
+        removed_mem = False
+        with self._sessions_lock:
+            if key == "default":
+                with self.agent_lock:
+                    self.agent.reset()
+                removed_mem = True
+            elif key in self._sessions:
+                agent, lock = self._sessions.pop(key)
+                with lock:
+                    agent.reset()
+                removed_mem = True
+        removed_db = self.session_store.delete_session(key) if self.session_store is not None else False
+        return removed_mem or removed_db
+
+    def list_sessions_data(self) -> list[dict[str, Any]]:
+        sessions: dict[str, dict[str, Any]] = {}
+        if self.session_store is not None:
+            for item in self.session_store.list_sessions():
+                sessions[item.session_id] = {
+                    "session_id": item.session_id,
+                    "message_count": item.message_count,
+                    "updated_at": item.updated_at,
+                }
+        with self._sessions_lock:
+            for key, (agent, _lock) in self._sessions.items():
+                if key not in sessions:
+                    history = getattr(agent, "history", None)
+                    count = (
+                        sum(1 for m in history if getattr(m, "role", None) != "system")
+                        if isinstance(history, list)
+                        else 0
+                    )
+                    sessions[key] = {
+                        "session_id": key,
+                        "message_count": count,
+                        "updated_at": "",
+                    }
+        return list(sessions.values())
+
+    def get_session_messages_data(self, session_id: str) -> list[dict[str, Any]]:
+        key = _normalize_session_id(session_id)
+        with self._sessions_lock:
+            entry = self._sessions.get(key)
+        if entry is not None:
+            agent, lock = entry
+            with lock:
+                history = getattr(agent, "history", None)
+                messages = list(history) if isinstance(history, list) else []
+        elif self.session_store is not None:
+            messages = self.session_store.load_messages(key)
+        else:
+            messages = []
+
+        return [
+            {"role": m.role, "content": m.content or ""}
+            for m in messages
+            if m.role in ("user", "model", "assistant") and m.content
+        ]
+
+    def record_telemetry(self, usage: TokenUsage) -> None:
+        with self._telemetry_lock:
+            self._total_requests += 1
+            self._cumulative_usage = self._cumulative_usage + usage
+
+    def telemetry_snapshot(self) -> dict[str, int]:
+        with self._telemetry_lock:
+            return {
+                "requests": self._total_requests,
+                "prompt_tokens": self._cumulative_usage.prompt_tokens,
+                "completion_tokens": self._cumulative_usage.completion_tokens,
+                "total_tokens": self._cumulative_usage.total_tokens,
+            }
 
     def get_ephemeral_session(self) -> tuple[VaquitaAgent, threading.Lock]:
         with self._sessions_lock:
@@ -184,7 +348,9 @@ class VaquitaHTTPServer(http.server.ThreadingHTTPServer):
                 self._sessions.move_to_end(key)
                 return self._sessions[key]
 
-            entry = (self.agent_factory(), threading.Lock())
+            agent = self.agent_factory()
+            self._hydrate_agent(agent, key)
+            entry = (agent, threading.Lock())
             self._sessions[key] = entry
             while len(self._sessions) > self._max_sessions:
                 evict_key = next((k for k in self._sessions if k != "default"), None)
@@ -218,13 +384,28 @@ class VaquitaRequestHandler(http.server.BaseHTTPRequestHandler):
             return False
         return True
 
+    def _validate_auth(self) -> bool:
+        expected = self.server.auth_token
+        if not expected:
+            return True
+        auth_header = self.headers.get("Authorization", "")
+        if auth_header.startswith("Bearer "):
+            provided = auth_header[7:].strip()
+            if hmac.compare_digest(provided, expected):
+                return True
+        self._send_json(
+            {"error": "Unauthorized: missing or invalid bearer token."},
+            status=HTTPStatus.UNAUTHORIZED,
+        )
+        return False
+
     def _send_cors_headers(self) -> None:
         origin = self._allowed_origin()
         if origin is not None:
             self.send_header("Access-Control-Allow-Origin", origin)
             self.send_header("Vary", "Origin")
-            self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
-            self.send_header("Access-Control-Allow-Headers", "Content-Type")
+            self.send_header("Access-Control-Allow-Methods", "GET, POST, DELETE, OPTIONS")
+            self.send_header("Access-Control-Allow-Headers", "Content-Type, Authorization")
 
     def _send_json(
         self,
@@ -259,10 +440,32 @@ class VaquitaRequestHandler(http.server.BaseHTTPRequestHandler):
                 "status": "ok",
                 "version": self.server.started_version,
                 "uptime_seconds": round(max(0.0, time.monotonic() - self.server.started_at), 1),
+                "auth_required": self.server.auth_token is not None,
+                "telemetry": self.server.telemetry_snapshot(),
             }
             if self.server.provider_name is not None:
                 payload["provider"] = self.server.provider_name
             self._send_json(payload)
+            return
+
+        if not self._validate_auth():
+            return
+
+        if parsed.path == "/api/sessions":
+            self._send_json({"sessions": self.server.list_sessions_data()})
+            return
+
+        if parsed.path.startswith("/api/sessions/"):
+            raw_sid = urllib.parse.unquote(parsed.path[len("/api/sessions/"):]).strip()
+            if not raw_sid:
+                self._send_json({"error": "Session ID must not be empty."}, status=HTTPStatus.BAD_REQUEST)
+                return
+            self._send_json(
+                {
+                    "session_id": _normalize_session_id(raw_sid),
+                    "messages": self.server.get_session_messages_data(raw_sid),
+                }
+            )
             return
 
         if parsed.path == "/api/profile":
@@ -357,8 +560,34 @@ class VaquitaRequestHandler(http.server.BaseHTTPRequestHandler):
             return None
         return body
 
+    def do_DELETE(self) -> None:
+        if not self._validate_origin():
+            return
+        if not self._validate_auth():
+            return
+
+        parsed = urllib.parse.urlsplit(self.path)
+        if parsed.path.startswith("/api/sessions/"):
+            raw_sid = urllib.parse.unquote(parsed.path[len("/api/sessions/"):]).strip()
+            if not raw_sid:
+                self._send_json({"error": "Session ID must not be empty."}, status=HTTPStatus.BAD_REQUEST)
+                return
+            deleted = self.server.delete_session(raw_sid)
+            if not deleted:
+                self._send_json({"error": f"Session '{raw_sid}' not found."}, status=HTTPStatus.NOT_FOUND)
+                return
+            self._send_json({"status": "ok", "session_id": _normalize_session_id(raw_sid)})
+            return
+
+        self._send_json(
+            {"error": f"Endpoint '{parsed.path}' not found."},
+            status=HTTPStatus.NOT_FOUND,
+        )
+
     def do_POST(self) -> None:
         if not self._validate_origin():
+            return
+        if not self._validate_auth():
             return
 
         if self.path not in (
@@ -412,6 +641,8 @@ class VaquitaRequestHandler(http.server.BaseHTTPRequestHandler):
         agent, lock = self.server.get_session(session_id)
         with lock:
             agent.reset()
+            if self.server.session_store is not None:
+                self.server.session_store.delete_session(session_id)
         self._send_json({"status": "ok", "session_id": session_id})
 
     def _handle_confirm(self, body: dict[str, Any]) -> None:
@@ -442,15 +673,14 @@ class VaquitaRequestHandler(http.server.BaseHTTPRequestHandler):
             return
 
         router = getattr(self.server.agent, "router", None)
-        if not isinstance(router, NeuralIntentRouter):
+        if not isinstance(router, TeachableIntentRouter):
             self._send_json(
                 {"error": "Active router does not support continuous learning."},
                 status=HTTPStatus.NOT_IMPLEMENTED,
             )
             return
 
-        with self.server.agent_lock:
-            router.add_samples([(text, intent)], retrain=True)
+        router.add_samples([(text, intent)], retrain=True)
         self._send_json({"status": "ok", "intent": intent, "text": text})
 
     def _handle_chat_stream(self, body: dict[str, Any]) -> None:
@@ -502,16 +732,21 @@ class VaquitaRequestHandler(http.server.BaseHTTPRequestHandler):
                 with listener_ctx:
                     response_text = agent.run_stream(prompt, on_token=on_token)
                 route = agent.last_route
+                usage, latency_ms = _extract_turn_telemetry(agent)
                 if ephemeral:
                     agent.reset()
-            intent_data = {
-                "label": route.intent if route else "unknown",
-                "confidence": route.confidence if route else 0.0,
-                "is_confident": route.is_confident if route else False,
-            }
+                else:
+                    self.server.persist_session(session_id, agent)
+            self.server.record_telemetry(usage)
             self._send_sse_event(
                 "done",
-                {"response": response_text, "intent": intent_data, "session_id": session_id},
+                {
+                    "response": response_text,
+                    "intent": _format_intent_data(route),
+                    "session_id": session_id,
+                    "usage": _format_usage_dict(usage),
+                    "latency_ms": latency_ms,
+                },
             )
         except (BrokenPipeError, ConnectionResetError):
             return
@@ -543,18 +778,19 @@ class VaquitaRequestHandler(http.server.BaseHTTPRequestHandler):
                     agent.reset()
                 response_text = agent.run(prompt)
                 route = agent.last_route
+                usage, latency_ms = _extract_turn_telemetry(agent)
                 if ephemeral:
                     agent.reset()
-            intent_data = {
-                "label": route.intent if route else "unknown",
-                "confidence": route.confidence if route else 0.0,
-                "is_confident": route.is_confident if route else False,
-            }
+                else:
+                    self.server.persist_session(session_id, agent)
+            self.server.record_telemetry(usage)
             self._send_json(
                 {
                     "response": response_text,
-                    "intent": intent_data,
+                    "intent": _format_intent_data(route),
                     "session_id": session_id,
+                    "usage": _format_usage_dict(usage),
+                    "latency_ms": latency_ms,
                 }
             )
         except ProviderError as exc:
@@ -601,17 +837,17 @@ class VaquitaRequestHandler(http.server.BaseHTTPRequestHandler):
             with lock:
                 response_text = agent.run(transcribed_prompt)
                 route = agent.last_route
-            intent_data = {
-                "label": route.intent if route else "unknown",
-                "confidence": route.confidence if route else 0.0,
-                "is_confident": route.is_confident if route else False,
-            }
+                usage, latency_ms = _extract_turn_telemetry(agent)
+                self.server.persist_session(session_id, agent)
+            self.server.record_telemetry(usage)
             self._send_json(
                 {
                     "transcribed_prompt": transcribed_prompt,
                     "response": response_text,
-                    "intent": intent_data,
+                    "intent": _format_intent_data(route),
                     "session_id": session_id,
+                    "usage": _format_usage_dict(usage),
+                    "latency_ms": latency_ms,
                 }
             )
         except VoiceError as exc:
@@ -653,6 +889,8 @@ class VaquitaServer:
         reminder_poll_seconds: float = 15.0,
         confirmation_broker: ConfirmationBroker | None = None,
         max_sessions: int = 16,
+        auth_token: str | None = None,
+        session_store: BaseSessionStore | None = None,
     ) -> None:
         self.host = host
         self.port = port
@@ -667,6 +905,8 @@ class VaquitaServer:
         self.reminder_poll_seconds = reminder_poll_seconds
         self.confirmation_broker = confirmation_broker or ConfirmationBroker()
         self.max_sessions = max_sessions
+        self.auth_token = auth_token
+        self.session_store = session_store
         self._httpd: VaquitaHTTPServer | None = None
         self._thread: threading.Thread | None = None
         self._scheduler: ReminderScheduler | None = None
@@ -687,6 +927,8 @@ class VaquitaServer:
                 reminder_store=self.reminder_store,
                 confirmation_broker=self.confirmation_broker,
                 max_sessions=self.max_sessions,
+                auth_token=self.auth_token,
+                session_store=self.session_store,
             )
             self.port = self._httpd.server_address[1]
             if self.reminder_store is not None:
@@ -729,6 +971,18 @@ class VaquitaServer:
             print("\nShutting down Vaquita daemon...")
         finally:
             self.stop()
+
+    def execute_prompt(self, prompt: str, session_id: str = "default") -> str:
+        if self._httpd is None:
+            raise ServerError("Server is not prepared.")
+        key = _normalize_session_id(session_id)
+        agent, lock = self._httpd.get_session(key)
+        with lock:
+            reply = agent.run(prompt)
+            usage, _ = _extract_turn_telemetry(agent)
+            self._httpd.persist_session(key, agent)
+        self._httpd.record_telemetry(usage)
+        return reply
 
     def stop(self) -> None:
         if self._scheduler is not None:

@@ -1,11 +1,9 @@
 import argparse
 from collections.abc import Callable, Sequence
-import json
 import os
 from pathlib import Path
 import sys
-import urllib.error
-import urllib.request
+import threading
 
 from dotenv import load_dotenv
 
@@ -13,43 +11,27 @@ from vaquita.core.agent import VaquitaAgent
 from vaquita.core.providers import (
     ProviderAuthError,
     ProviderError,
-    StreamingLLMProvider,
     ToolCall,
 )
 from vaquita.core.router import IntentRoute
 from vaquita.core.voice import (
     BaseSpeechSynthesizer,
     BaseWakeWordListener,
-    SpeechSynthesisError,
     WakeWordEvent,
     WakeWordModelError,
 )
-
-
-def _trigger_hud(action: str = "toggle") -> bool:
-    import subprocess
-    import urllib.error
-    import urllib.request
-
-    try:
-        req = urllib.request.Request(
-            f"http://127.0.0.1:8766/{action}",
-            data=action.encode("utf-8"),
-            method="POST",
-        )
-        with urllib.request.urlopen(req, timeout=0.8):
-            return True
-    except (urllib.error.URLError, OSError):
-        root = Path(__file__).resolve().parents[3]
-        for rel in (
-            "desktop/src-tauri/target/debug/vaquita-desktop",
-            "desktop/src-tauri/target/release/vaquita-desktop",
-        ):
-            binary = root / rel
-            if binary.exists():
-                subprocess.Popen([str(binary)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-                return True
-        return False
+from vaquita.interface.daemon_client import (
+    maybe_speak as _maybe_speak,
+    trigger_hud as _trigger_hud,
+    try_daemon_stream,
+)
+from vaquita.interface.repl import (
+    execute_and_print as _execute_and_print,
+    run_interactive,
+    teach_intent as _teach_intent,
+)
+from vaquita.logging_utils import configure_logging
+from vaquita.version import get_package_version
 
 
 def _log_intent(route: IntentRoute) -> None:
@@ -82,6 +64,27 @@ def _reject_mutating_in_daemon(command: str) -> bool:
     return False
 
 
+def _try_daemon_stream(
+    host: str,
+    port: int,
+    prompt: str,
+    requested_provider: str | None = None,
+    synthesizer: BaseSpeechSynthesizer | None = None,
+    auto_approve: bool = False,
+    session_id: str | None = None,
+) -> int | None:
+    return try_daemon_stream(
+        host=host,
+        port=port,
+        prompt=prompt,
+        confirm_fn=_confirm_command,
+        requested_provider=requested_provider,
+        synthesizer=synthesizer,
+        auto_approve=auto_approve,
+        session_id=session_id,
+    )
+
+
 def build_agent(
     provider_name: str | None = None,
     auto_approve: bool = False,
@@ -100,8 +103,8 @@ def build_agent(
 ) -> VaquitaAgent:
     from vaquita.core.router import BaseIntentRouter
     from vaquita.factory import create_agent
+    from vaquita.infrastructure.reminders import BaseReminderStore
     from vaquita.memory.base import BaseMemory, BaseProfileStore
-    from vaquita.tools.reminders import BaseReminderStore
 
     resolved_confirm = None if auto_approve else (confirm_fn or _confirm_command)
     resolved_reminders = reminder_store if isinstance(reminder_store, BaseReminderStore) else None
@@ -141,202 +144,6 @@ def _resolve_synthesizer(enabled: bool) -> BaseSpeechSynthesizer | None:
     return synthesizer
 
 
-def _maybe_speak(text: str, synthesizer: BaseSpeechSynthesizer | None) -> None:
-    if synthesizer is None or not text.strip():
-        return
-    try:
-        synthesizer.speak(text)
-    except SpeechSynthesisError as exc:
-        print(f"[tts] Error: {exc}", file=sys.stderr)
-
-
-def _post_daemon_confirm(base_url: str, token: str, approved: bool) -> None:
-    confirm_req = urllib.request.Request(
-        f"{base_url}/api/confirm",
-        data=json.dumps({"token": token, "approved": approved}).encode("utf-8"),
-        headers={"Content-Type": "application/json"},
-        method="POST",
-    )
-    try:
-        with urllib.request.urlopen(confirm_req, timeout=5.0):
-            return
-    except (urllib.error.URLError, OSError):
-        return
-
-
-def _try_daemon_stream(
-    host: str,
-    port: int,
-    prompt: str,
-    requested_provider: str | None = None,
-    synthesizer: BaseSpeechSynthesizer | None = None,
-    auto_approve: bool = False,
-    session_id: str | None = None,
-) -> int | None:
-    base_url = f"http://{host}:{port}"
-    try:
-        with urllib.request.urlopen(f"{base_url}/api/health", timeout=0.15) as health_resp:
-            if health_resp.status != 200:
-                return None
-            health = json.loads(health_resp.read().decode("utf-8"))
-    except (urllib.error.URLError, OSError, ValueError):
-        return None
-
-    if not isinstance(health, dict) or health.get("status") != "ok":
-        return None
-
-    daemon_provider = health.get("provider")
-    if (
-        requested_provider is not None
-        and isinstance(daemon_provider, str)
-        and daemon_provider.lower() != requested_provider.lower()
-    ):
-        return None
-
-    stream_body: dict[str, object] = {"prompt": prompt}
-    if session_id:
-        stream_body["session_id"] = session_id
-    else:
-        stream_body["ephemeral"] = True
-
-    req = urllib.request.Request(
-        f"{base_url}/api/chat/stream",
-        data=json.dumps(stream_body).encode("utf-8"),
-        headers={"Content-Type": "application/json"},
-        method="POST",
-    )
-    streamed = False
-    current_event = "message"
-    try:
-        with urllib.request.urlopen(req, timeout=60.0) as resp:
-            for raw_line in resp:
-                line = raw_line.decode("utf-8", errors="replace").rstrip("\r\n")
-                if line.startswith("event:"):
-                    current_event = line[6:].strip()
-                    continue
-                if not line.startswith("data:"):
-                    continue
-                payload = json.loads(line[5:].strip())
-                if current_event == "token":
-                    token = str(payload.get("token", ""))
-                    if token:
-                        streamed = True
-                        print(token, end="", flush=True)
-                elif current_event == "tool_call":
-                    tool_name = str(payload.get("name", "tool"))
-                    args_obj = payload.get("arguments")
-                    cmd = args_obj.get("command", "") if isinstance(args_obj, dict) else ""
-                    detail = cmd if cmd else args_obj
-                    print(f"[{tool_name}] {detail}")
-                elif current_event == "confirm_required":
-                    confirm_token = str(payload.get("token", ""))
-                    command = str(payload.get("command", ""))
-                    approved = True if auto_approve else _confirm_command(command)
-                    if confirm_token:
-                        _post_daemon_confirm(base_url, confirm_token, approved)
-                elif current_event == "done":
-                    final_text = str(payload.get("response", ""))
-                    if streamed:
-                        print()
-                    elif final_text:
-                        print(final_text)
-                    _maybe_speak(final_text, synthesizer)
-                    return 0
-                elif current_event == "error":
-                    if streamed:
-                        print()
-                    print(f"Error: {payload.get('error', 'Unknown daemon error')}", file=sys.stderr)
-                    return 1
-    except (urllib.error.URLError, OSError, ValueError):
-        return None
-
-    return 0 if streamed else None
-
-
-def _teach_intent(
-    intent: str,
-    text: str,
-    router: object | None = None,
-) -> int:
-    from vaquita.factory import create_router
-    from vaquita.neural.router import NeuralIntentRouter
-
-    clean_intent = intent.strip()
-    clean_text = text.strip()
-    if not clean_intent or not clean_text:
-        print("Error: intent and text must not be empty.", file=sys.stderr)
-        return 1
-
-    target_router = router if isinstance(router, NeuralIntentRouter) else create_router()
-    if not isinstance(target_router, NeuralIntentRouter):
-        print("Error: active router does not support continuous learning.", file=sys.stderr)
-        return 1
-
-    target_router.add_samples([(clean_text, clean_intent)], retrain=True)
-    print(f"[router] Aprendido: '{clean_text}' -> {clean_intent}")
-    return 0
-
-
-def _execute_and_print(
-    agent: VaquitaAgent,
-    prompt: str,
-    synthesizer: BaseSpeechSynthesizer | None = None,
-) -> None:
-    if isinstance(agent, VaquitaAgent) and isinstance(agent.provider, StreamingLLMProvider):
-        streamed = False
-
-        def on_token(token: str) -> None:
-            nonlocal streamed
-            streamed = True
-            print(token, end="", flush=True)
-
-        response = agent.run_stream(prompt, on_token=on_token)
-        if streamed:
-            print()
-        elif response:
-            print(response)
-        _maybe_speak(response, synthesizer)
-        return
-
-    response = agent.run(prompt)
-    print(response)
-    _maybe_speak(response, synthesizer)
-
-
-def run_interactive(
-    agent: VaquitaAgent,
-    synthesizer: BaseSpeechSynthesizer | None = None,
-) -> None:
-    print("Vaquita - Terminal Assistant (type 'exit' to quit, 'clear' to reset history)")
-    while True:
-        try:
-            user_input = input("vaquita> ").strip()
-        except (KeyboardInterrupt, EOFError):
-            print()
-            break
-
-        if not user_input:
-            continue
-        if user_input.lower() in ("exit", "quit"):
-            break
-        if user_input.lower() in ("clear", "reset"):
-            agent.reset()
-            print("Session history cleared.")
-            continue
-        if user_input.lower().startswith("/teach "):
-            parts = user_input.split(maxsplit=2)
-            if len(parts) < 3 or not parts[2].strip():
-                print("Uso: /teach <intent> <frase>", file=sys.stderr)
-                continue
-            _teach_intent(parts[1].strip(), parts[2].strip(), router=agent.router)
-            continue
-
-        try:
-            _execute_and_print(agent, user_input, synthesizer=synthesizer)
-        except ProviderError as exc:
-            print(f"Error: {exc}", file=sys.stderr)
-
-
 def load_configuration() -> None:
     load_dotenv()
 
@@ -370,15 +177,24 @@ def _run_serve(args: argparse.Namespace) -> int:
         create_profile_store,
         create_reminder_store,
         create_router,
+        create_session_store,
     )
-    from vaquita.interface.server import ConfirmationBroker, ServerError, VaquitaServer
+    from vaquita.interface.server import (
+        ConfirmationBroker,
+        ServerError,
+        VaquitaServer,
+        ensure_daemon_token,
+    )
 
     profile_store = create_profile_store() if args.memory else None
     episodic_memory = create_episodic_memory() if args.memory else None
+    session_store = create_session_store() if args.memory else None
     shared_router = create_router() if args.router else None
     reminder_store = create_reminder_store()
     confirmation_broker = ConfirmationBroker()
     active_provider = args.provider or os.getenv("VAQUITA_PROVIDER") or "groq"
+    daemon_token = ensure_daemon_token()
+    synthesizer = _resolve_synthesizer(args.speak)
     server = VaquitaServer(
         agent_factory=lambda: build_agent(
             provider_name=args.provider,
@@ -397,6 +213,8 @@ def _run_serve(args: argparse.Namespace) -> int:
         provider_name=active_provider,
         reminder_store=reminder_store,
         confirmation_broker=confirmation_broker,
+        auth_token=daemon_token,
+        session_store=session_store,
     )
 
     try:
@@ -422,6 +240,13 @@ def _run_serve(args: argparse.Namespace) -> int:
                         "HUD desktop binary not found. Compile it with 'cargo build --manifest-path desktop/src-tauri/Cargo.toml'.",
                         file=sys.stderr,
                     )
+                if evt.command:
+                    try:
+                        reply = server.execute_prompt(evt.command, session_id="hud")
+                        print(f"\n[vaquita] {reply}\n")
+                        _maybe_speak(reply, synthesizer)
+                    except ProviderError as exc:
+                        print(f"[wake] Error procesando comando: {exc}", file=sys.stderr)
 
             wake_listener.start(on_wake_serve)
             print("[wake] Daemon activo (escuchando 'Vaquita' en micrófono)...")
@@ -435,8 +260,6 @@ def _run_serve(args: argparse.Namespace) -> int:
 
 
 def _run_listen(args: argparse.Namespace) -> int:
-    import threading
-
     try:
         wake_listener = _init_wake_listener(args)
     except WakeWordModelError as exc:
@@ -467,7 +290,7 @@ def _run_listen(args: argparse.Namespace) -> int:
                 resp = active_agent.run(evt.command)
                 print(f"\n[vaquita] {resp}\n")
                 _maybe_speak(resp, synthesizer)
-            except Exception as exc:
+            except ProviderError as exc:
                 print(f"Error procesando comando: {exc}", file=sys.stderr)
 
     wake_listener.start(on_wake_cli)
@@ -480,11 +303,7 @@ def _run_listen(args: argparse.Namespace) -> int:
     return 0
 
 
-def main(argv: Sequence[str] | None = None) -> int:
-    from vaquita.interface.server import get_package_version
-
-    load_configuration()
-
+def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="vaquita",
         description="Virtual Assistant Query & Utility Interface for Terminal Automation",
@@ -493,6 +312,12 @@ def main(argv: Sequence[str] | None = None) -> int:
         "--version",
         action="version",
         version=f"%(prog)s {get_package_version()}",
+    )
+    parser.add_argument(
+        "-v",
+        "--verbose",
+        action="store_true",
+        help="Enable verbose debug logging.",
     )
     parser.add_argument(
         "-y",
@@ -607,8 +432,14 @@ def main(argv: Sequence[str] | None = None) -> int:
         nargs="*",
         help="Prompt to execute directly. If omitted, starts interactive mode.",
     )
+    return parser
 
+
+def main(argv: Sequence[str] | None = None) -> int:
+    load_configuration()
+    parser = _build_parser()
     args, remaining = parser.parse_known_args(argv)
+    configure_logging(verbose=args.verbose)
 
     if args.teach is not None:
         return _teach_intent(args.teach[0], args.teach[1])
@@ -663,7 +494,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     except ProviderAuthError as exc:
         print(f"Error: {exc}", file=sys.stderr)
         return 1
-    except Exception as exc:
+    except (ValueError, OSError) as exc:
         print(f"Initialization error: {exc}", file=sys.stderr)
         return 1
 
