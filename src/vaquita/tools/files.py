@@ -2,12 +2,11 @@ from collections.abc import Callable
 import os
 from pathlib import Path
 import re
-import stat
 import subprocess
-import tempfile
 from typing import Any
 
 from vaquita.core.providers import ToolDefinition
+from vaquita.infrastructure.fs import atomic_write_text
 from vaquita.infrastructure.process import find_binary
 from vaquita.tools.base import BaseTool
 
@@ -66,34 +65,7 @@ def _is_protected_path(target: Path) -> bool:
 
 
 def _atomic_write_text(target: Path, content: str) -> None:
-    target.parent.mkdir(parents=True, exist_ok=True)
-    existing_mode: int | None = None
-    if target.exists():
-        existing_mode = stat.S_IMODE(target.stat().st_mode)
-
-    tmp_path: Path | None = None
-    try:
-        with tempfile.NamedTemporaryFile(
-            mode="w",
-            encoding="utf-8",
-            dir=target.parent,
-            prefix=f".{target.name}.",
-            suffix=".tmp",
-            delete=False,
-        ) as tmp:
-            tmp_path = Path(tmp.name)
-            tmp.write(content)
-        if existing_mode is not None:
-            os.chmod(tmp_path, existing_mode)
-        else:
-            current_umask = os.umask(0)
-            os.umask(current_umask)
-            os.chmod(tmp_path, 0o666 & ~current_umask)
-        tmp_path.replace(target)
-    except Exception:
-        if tmp_path is not None:
-            tmp_path.unlink(missing_ok=True)
-        raise
+    atomic_write_text(target, content, preserve_mode=True)
 
 
 class ReadFileTool(BaseTool):

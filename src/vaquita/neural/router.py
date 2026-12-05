@@ -2,10 +2,10 @@ from collections.abc import Sequence
 from importlib.resources import files
 import json
 from pathlib import Path
-import tempfile
 import threading
 
 from vaquita.core.router import BaseIntentRouter, IntentRoute
+from vaquita.infrastructure.fs import atomic_write_text
 from vaquita.neural.intent import FEATURE_SCHEMA_VERSION, IntentClassifier
 
 DEFAULT_MODEL_DIR = Path.home() / ".config" / "vaquita" / "models"
@@ -80,29 +80,11 @@ class NeuralIntentRouter(BaseIntentRouter):
         with self._lock:
             if self.dataset_path is None:
                 return
-            self.dataset_path.parent.mkdir(parents=True, exist_ok=True)
             payload = [
                 {"text": text, "intent": intent}
                 for text, intent in self._samples
             ]
-            serialized = json.dumps(payload, indent=2)
-            tmp_path: Path | None = None
-            try:
-                with tempfile.NamedTemporaryFile(
-                    mode="w",
-                    encoding="utf-8",
-                    dir=self.dataset_path.parent,
-                    prefix=f".{self.dataset_path.name}.",
-                    suffix=".tmp",
-                    delete=False,
-                ) as tmp:
-                    tmp_path = Path(tmp.name)
-                    tmp.write(serialized)
-                tmp_path.replace(self.dataset_path)
-            except Exception:
-                if tmp_path is not None:
-                    tmp_path.unlink(missing_ok=True)
-                raise
+            atomic_write_text(self.dataset_path, json.dumps(payload, indent=2), mode=0o600)
 
     def train_and_save(
         self,

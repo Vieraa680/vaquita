@@ -3,12 +3,14 @@ from datetime import datetime, timedelta
 from pathlib import Path
 import re
 import sqlite3
-import sys
 import threading
 from typing import Protocol, runtime_checkable
 import uuid
 
 from vaquita.core.notifications import BaseNotifier
+from vaquita.logging_utils import get_logger
+
+_LOGGER = get_logger(__name__)
 
 DEFAULT_REMINDERS_DB_PATH = Path.home() / ".config" / "vaquita" / "reminders.db"
 _RELATIVE_TIME_RE = re.compile(r"^\+?(\d+)\s*([smhd])$", re.IGNORECASE)
@@ -87,6 +89,8 @@ class SQLiteReminderStore(BaseReminderStore):
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         conn = sqlite3.connect(self.db_path, timeout=5.0)
         conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA journal_mode=WAL")
+        conn.execute("PRAGMA synchronous=NORMAL")
         return conn
 
     def _init_db(self) -> None:
@@ -226,7 +230,7 @@ class ReminderScheduler:
             try:
                 self.check_once()
             except (sqlite3.Error, OSError, ValueError) as exc:
-                print(f"[reminders] Scheduler error: {exc}", file=sys.stderr)
+                _LOGGER.warning("Reminder scheduler error: %s", exc)
             self._stop_event.wait(self._poll_interval)
 
     def start(self) -> None:

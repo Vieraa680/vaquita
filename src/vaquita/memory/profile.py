@@ -1,9 +1,9 @@
 import json
 from pathlib import Path
-import tempfile
 import threading
 from typing import Any
 
+from vaquita.infrastructure.fs import atomic_write_text
 from vaquita.memory.base import BaseProfileStore
 
 DEFAULT_PROFILE_PATH = Path.home() / ".config" / "vaquita" / "profile.json"
@@ -57,29 +57,12 @@ class UserProfileStore(BaseProfileStore):
                 pass
 
     def _save(self) -> None:
-        self.path.parent.mkdir(parents=True, exist_ok=True)
         payload = json.dumps(self._data, indent=2)
-        tmp_path: Path | None = None
+        atomic_write_text(self.path, payload, mode=0o600)
         try:
-            with tempfile.NamedTemporaryFile(
-                mode="w",
-                encoding="utf-8",
-                dir=self.path.parent,
-                prefix=f".{self.path.name}.",
-                suffix=".tmp",
-                delete=False,
-            ) as tmp:
-                tmp_path = Path(tmp.name)
-                tmp.write(payload)
-            tmp_path.replace(self.path)
-            try:
-                self._last_mtime_ns = self.path.stat().st_mtime_ns
-            except OSError:
-                self._last_mtime_ns = None
-        except Exception:
-            if tmp_path is not None:
-                tmp_path.unlink(missing_ok=True)
-            raise
+            self._last_mtime_ns = self.path.stat().st_mtime_ns
+        except OSError:
+            self._last_mtime_ns = None
 
     def get_fact(self, key: str, default: Any = None) -> Any:
         with self._lock:

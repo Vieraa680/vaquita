@@ -4,9 +4,9 @@ from dataclasses import dataclass
 import json
 import math
 from pathlib import Path
-import tempfile
 
 from vaquita.core.text_prep import tokenize as tokenize
+from vaquita.infrastructure.fs import atomic_write_text
 from vaquita.neural.autograd import Value
 from vaquita.neural.mlp import MLP
 
@@ -363,7 +363,6 @@ class IntentClassifier:
             raise RuntimeError("IntentClassifier must be fitted before save.")
 
         target = Path(path)
-        target.parent.mkdir(parents=True, exist_ok=True)
         payload = {
             "schema_version": self.schema_version,
             "hidden_size": self._hidden_size,
@@ -384,24 +383,7 @@ class IntentClassifier:
                 for layer in self._mlp.layers
             ],
         }
-        serialized = json.dumps(payload, indent=2)
-        tmp_path: Path | None = None
-        try:
-            with tempfile.NamedTemporaryFile(
-                mode="w",
-                encoding="utf-8",
-                dir=target.parent,
-                prefix=f".{target.name}.",
-                suffix=".tmp",
-                delete=False,
-            ) as tmp:
-                tmp_path = Path(tmp.name)
-                tmp.write(serialized)
-            tmp_path.replace(target)
-        except Exception:
-            if tmp_path is not None:
-                tmp_path.unlink(missing_ok=True)
-            raise
+        atomic_write_text(target, json.dumps(payload, indent=2), mode=0o600)
 
     @classmethod
     def load(cls, path: str | Path) -> "IntentClassifier":
