@@ -353,6 +353,33 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Install and enable the systemd --user daemon service.",
     )
     parser.add_argument(
+        "--uninstall-service",
+        action="store_true",
+        help="Disable and remove the systemd --user daemon service.",
+    )
+    parser.add_argument(
+        "--doctor",
+        action="store_true",
+        help="Check Vaquita configuration, daemon status, and Linux tool dependencies.",
+    )
+    parser.add_argument(
+        "--status",
+        action="store_true",
+        help="Show running daemon status, active provider, uptime, and token telemetry.",
+    )
+    parser.add_argument(
+        "--sessions",
+        action="store_true",
+        help="List persisted daemon conversation sessions.",
+    )
+    parser.add_argument(
+        "--delete-session",
+        type=str,
+        default=None,
+        metavar="SESSION_ID",
+        help="Delete a persisted daemon conversation session by ID.",
+    )
+    parser.add_argument(
         "--hud",
         "--toggle",
         dest="hud",
@@ -444,15 +471,54 @@ def main(argv: Sequence[str] | None = None) -> int:
     if args.teach is not None:
         return _teach_intent(args.teach[0], args.teach[1])
 
+    if args.doctor:
+        from vaquita.interface.ops import run_doctor
+
+        return run_doctor(host=args.host, port=args.port)
+
+    if args.status:
+        from vaquita.interface.ops import run_status
+
+        return run_status(host=args.host, port=args.port)
+
+    if args.sessions:
+        from vaquita.interface.ops import run_sessions_list
+
+        return run_sessions_list(host=args.host, port=args.port)
+
+    if args.delete_session is not None:
+        from vaquita.interface.ops import run_session_delete
+
+        return run_session_delete(host=args.host, port=args.port, session_id=args.delete_session)
+
     if args.install_service:
         from vaquita.infrastructure.systemd import SystemdServiceError, install_user_service
 
         try:
-            unit_path = install_user_service(host=args.host, port=args.port)
+            unit_path = install_user_service(
+                host=args.host,
+                port=args.port,
+                listen=args.listen,
+                speak=args.speak,
+            )
         except SystemdServiceError as exc:
             print(f"Error installing service: {exc}", file=sys.stderr)
             return 1
         print(f"Installed and enabled systemd user service: {unit_path}")
+        return 0
+
+    if args.uninstall_service:
+        from vaquita.infrastructure.systemd import SystemdServiceError, uninstall_user_service
+
+        try:
+            removed = uninstall_user_service()
+        except SystemdServiceError as exc:
+            print(f"Error uninstalling service: {exc}", file=sys.stderr)
+            return 1
+        if removed:
+            print("Disabled and removed systemd user service.")
+        else:
+            print("No systemd user service found to remove.")
         return 0
 
     if args.hud:
