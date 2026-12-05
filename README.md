@@ -127,7 +127,11 @@ vaquita ls -la /var/log
 - `--no-router`: Disables the local neural intent router.
 - `--no-memory`: Disables persistent profile and episodic memory.
 - `--serve`: Starts the local HTTP/SSE daemon (`--host`, `--port`) with background reminder notifications.
-- `--install-service`: Installs and enables the `systemd --user` daemon service (`~/.config/systemd/user/vaquita.service`).
+- `--install-service`: Installs and enables the `systemd --user` daemon service (`~/.config/systemd/user/vaquita.service`, combinable with `--listen` and `--speak`).
+- `--uninstall-service`: Disables and removes the `systemd --user` daemon service.
+- `--doctor`: Checks configuration, active provider, daemon status, voice backends, and optional Linux binaries.
+- `--status`: Displays running daemon version, provider, uptime, and cumulative token telemetry.
+- `--sessions` / `--delete-session ID`: Lists or deletes persisted daemon conversation sessions.
 - `--session NAME`: Reuses a named daemon session across one-shot CLI calls (by default one-shots run ephemerally with clean history).
 - `--no-daemon`: Bypasses a running local daemon and executes standalone.
 - `--voice`: Records microphone input for a single voice command (`--voice-duration`).
@@ -160,7 +164,7 @@ Endpoints:
 - `GET /api/sessions`, `GET /api/sessions/<id>`, `DELETE /api/sessions/<id>` — inspect or delete persisted conversation sessions.
 - `POST /api/chat` and `POST /api/chat/stream` — chat and SSE streaming (`token`, `tool_call`, `confirm_required`, `done`, `error`).
 - `POST /api/confirm` — resolves a pending `confirm_required` token (`approved: true|false`).
-- `POST /api/voice` — microphone/audio transcription and execution.
+- `POST /api/voice` and `POST /api/voice/stream` — microphone/audio transcription and execution (JSON or SSE with `transcribed`, `token`, `tool_call`, `confirm_required`, `done`, `error`).
 - `POST /api/reset` — clears the target `session_id` history.
 - `POST /api/teach` — adds a training phrase to the local intent router.
 
