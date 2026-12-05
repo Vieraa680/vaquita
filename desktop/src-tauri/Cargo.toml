@@ -1,6 +1,6 @@
 [package]
 name = "vaquita-desktop"
-version = "0.7.0"
+version = "0.8.0"
 description = "Vaquita Desktop HUD"
 edition = "2021"
 

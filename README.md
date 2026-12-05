@@ -132,6 +132,7 @@ vaquita ls -la /var/log
 - `--doctor`: Checks configuration, active provider, daemon status, voice backends, and optional Linux binaries.
 - `--status`: Displays running daemon version, provider, uptime, and cumulative token telemetry.
 - `--sessions` / `--delete-session ID`: Lists or deletes persisted daemon conversation sessions.
+- `--spotify-login` / `--spotify-logout`: Authorizes or clears local Spotify Connect OAuth 2.0 PKCE tokens (`~/.config/vaquita/spotify_tokens.json`, `0600`).
 - `--session NAME`: Reuses a named daemon session across one-shot CLI calls (by default one-shots run ephemerally with clean history).
 - `--no-daemon`: Bypasses a running local daemon and executes standalone.
 - `--voice`: Records microphone input for a single voice command (`--voice-duration`).
@@ -152,6 +153,7 @@ vaquita -y "create a backup directory in /tmp/backup"
 - **Memory**: live `profile.json` facts (`remember_fact`) and SQLite FTS5 episodic memory (`save_episode`, `recall_memory`).
 - **Reminders**: SQLite-backed `set_reminder`, `list_reminders`, `cancel_reminder` (`+30s`, `+15m`, `+2h`, `+1d`, `HH:MM`, ISO) with background `notify-send` alerts in `--serve`.
 - **Desktop & Media**: `media_control` (`playerctl`, `wpctl`/`pactl` + fast-path), `brightness_control` (`brightnessctl` + fast-path), `clipboard` (`wl-clipboard`/`xclip`/`xsel` + read/write fast-path), and `open_target` (`xdg-open`).
+- **Smart TV & Spotify Connect** *(enabled automatically when configured)*: `spotify_control` (Spotify Web API OAuth PKCE across any device/network with search, queue, device transfer, volume, fast-path, and optional Android TV auto-wake) and `android_tv_control` (network ADB with `adb mdns` auto-discovery, automatic Wake-on-LAN MAC caching, confirmation-guarded `sleep`, app launching, and remote controls).
 
 ### Local HTTP/SSE Daemon (`--serve`)
 

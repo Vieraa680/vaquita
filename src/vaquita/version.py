@@ -1,6 +1,6 @@
 import importlib.metadata
 
-_FALLBACK_VERSION = "0.7.0"
+_FALLBACK_VERSION = "0.8.0"
 
 
 def get_package_version() -> str:
