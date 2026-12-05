@@ -130,6 +130,29 @@ _TOOL_KEYWORD_STOPWORDS = frozenset(
         "only",
         "tool",
         "dummy",
+        "linux",
+        "local",
+        "system",
+        "host",
+        "user",
+        "text",
+        "time",
+        "default",
+        "output",
+        "path",
+        "action",
+        "actions",
+        "control",
+        "command",
+        "execute",
+        "retrieve",
+        "using",
+        "without",
+        "existing",
+        "optional",
+        "exact",
+        "valid",
+        "status",
         "para",
         "con",
         "por",
@@ -167,8 +190,14 @@ class DefaultToolSelector:
         if extra_intent_allowlist:
             self._intent_allowlist.update(extra_intent_allowlist)
         self._domain_groups = tuple(_DOMAIN_TOOL_GROUPS) + tuple(extra_domain_groups)
+        self._keyword_cache: dict[tuple[tuple[str, str], ...], frozenset[str]] = {}
 
     def _derive_tool_keywords(self, tools: Sequence[ToolDefinition]) -> frozenset[str]:
+        cache_key = tuple((t.name, t.description) for t in tools)
+        cached = self._keyword_cache.get(cache_key)
+        if cached is not None:
+            return cached
+
         keywords: set[str] = set()
         registered = {t.name for t in tools}
         for tool in tools:
@@ -183,7 +212,11 @@ class DefaultToolSelector:
         for group_tools, cues in self._domain_groups:
             if group_tools & registered:
                 keywords.update(cues)
-        return frozenset(keywords)
+        result = frozenset(keywords)
+        if len(self._keyword_cache) > 16:
+            self._keyword_cache.clear()
+        self._keyword_cache[cache_key] = result
+        return result
 
     def _match_domain_tools(
         self,

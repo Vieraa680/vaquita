@@ -1,16 +1,20 @@
-import ast
 from collections.abc import Callable
 from datetime import datetime
-import operator
 from pathlib import Path
 import re
-import shutil
-import socket
-import unicodedata
 
 from vaquita.core.fast_path import BaseFastPath
 from vaquita.core.router import IntentRoute
 from vaquita.core.text_prep import preprocess_query
+from vaquita.infrastructure.math_eval import try_calculate as _try_calculate
+from vaquita.infrastructure.system_probes import (
+    read_battery_summary,
+    read_cpu_temp,
+    read_disk_summary,
+    read_local_ip,
+    read_ram_summary,
+    read_uptime_summary,
+)
 
 _GREETING_RESPONSES: dict[str, str] = {
     "hola": "Hola. ¿En qué te ayudo?",
@@ -109,12 +113,6 @@ _CLIPBOARD_WRITE_COLON_RE = re.compile(
     r"^(?:copi[aá]|copiar)\s+(?:al|en\s+el)\s+portapapeles\s*:\s*(.+)$",
     re.IGNORECASE | re.DOTALL,
 )
-_CALC_PREFIX = re.compile(
-    r"^(?:cuanto es|calcula|calcular|resuelve|resultado de)\s+",
-    re.IGNORECASE,
-)
-_MATH_EXPR = re.compile(r"^[0-9\s+\-*/().%]+$")
-
 
 _WEEKDAYS_ES = (
     "lunes",
@@ -141,66 +139,37 @@ _MONTHS_ES = (
     "diciembre",
 )
 
-
-def _format_date_text(now: datetime) -> str:
-    weekday = _WEEKDAYS_ES[now.weekday()]
-    month = _MONTHS_ES[now.month]
-    return f"Hoy es {weekday} {now.day} de {month} de {now.year}."
-
-
-def _read_ram_summary() -> str | None:
-    meminfo = Path("/proc/meminfo")
-    if not meminfo.is_file():
-        return None
-
-    values: dict[str, int] = {}
-    for line in meminfo.read_text(encoding="utf-8").splitlines():
-        parts = line.split()
-        if len(parts) >= 2 and parts[0].endswith(":"):
-            key = parts[0][:-1]
-            try:
-                values[key] = int(parts[1])
-            except ValueError:
-                continue
-
-    total_kb = values.get("MemTotal")
-    avail_kb = values.get("MemAvailable")
-    if not total_kb or avail_kb is None:
-        return None
-
-    used_kb = max(0, total_kb - avail_kb)
-    total_gb = total_kb / (1024 * 1024)
-    used_gb = used_kb / (1024 * 1024)
-    avail_gb = avail_kb / (1024 * 1024)
-    pct = (used_kb / total_kb) * 100.0
-    return f"RAM en uso: {used_gb:.2f} / {total_gb:.2f} GiB ({pct:.0f}%), libre: {avail_gb:.2f} GiB."
-
-
-def _read_disk_summary() -> str:
-    usage = shutil.disk_usage("/")
-    total_gb = usage.total / (1024**3)
-    used_gb = usage.used / (1024**3)
-    free_gb = usage.free / (1024**3)
-    pct = (usage.used / usage.total) * 100.0 if usage.total else 0.0
-    return f"Disco (/): {used_gb:.1f} / {total_gb:.1f} GiB usados ({pct:.0f}%), libre: {free_gb:.1f} GiB."
-
-
-def _read_uptime_summary() -> str | None:
-    uptime_path = Path("/proc/uptime")
-    load_path = Path("/proc/loadavg")
-    if not uptime_path.is_file():
-        return None
-
-    seconds = float(uptime_path.read_text(encoding="utf-8").split()[0])
-    hours, rem = divmod(int(seconds), 3600)
-    minutes = rem // 60
-    load_info = ""
-    if load_path.is_file():
-        loads = load_path.read_text(encoding="utf-8").split()[:3]
-        load_info = f" | Load avg: {', '.join(loads)}"
-    return f"Uptime: {hours}h {minutes}m{load_info}."
-
-
+_EXPLANATORY_WORDS = frozenset(
+    {
+        "explicame",
+        "explica",
+        "explicar",
+        "significa",
+        "definicion",
+        "diferencia",
+        "liberar",
+        "libero",
+        "optimizar",
+        "mejorar",
+        "reducir",
+        "solucionar",
+        "arreglar",
+        "instalar",
+        "explain",
+        "meaning",
+        "tutorial",
+    }
+)
+_EXPLANATORY_PHRASES = (
+    "que es ",
+    "para que sirve",
+    "como funciona",
+    "como puedo ",
+    "por que ",
+    "what is ",
+    "how does ",
+    "how to ",
+)
 _IP_EXCLUDED_WORDS = frozenset(
     {
         "publica",
@@ -214,11 +183,44 @@ _IP_EXCLUDED_WORDS = frozenset(
         "asignar",
         "ping",
         "servidor",
-        "explicame",
-        "explica",
-        "significa",
     }
-)
+) | _EXPLANATORY_WORDS
+
+
+def _format_date_text(now: datetime) -> str:
+    weekday = _WEEKDAYS_ES[now.weekday()]
+    month = _MONTHS_ES[now.month]
+    return f"Hoy es {weekday} {now.day} de {month} de {now.year}."
+
+
+def _read_ram_summary() -> str | None:
+    return read_ram_summary(path_cls=Path)
+
+
+def _read_disk_summary() -> str:
+    return read_disk_summary()
+
+
+def _read_uptime_summary() -> str | None:
+    return read_uptime_summary(path_cls=Path)
+
+
+def _read_battery_summary() -> str:
+    return read_battery_summary(path_cls=Path)
+
+
+def _read_local_ip() -> str:
+    return read_local_ip()
+
+
+def _read_cpu_temp() -> str | None:
+    return read_cpu_temp(path_cls=Path)
+
+
+def _is_explanatory_query(normalized: str, words: list[str]) -> bool:
+    if any(word in _EXPLANATORY_WORDS for word in words):
+        return True
+    return any(phrase in normalized for phrase in _EXPLANATORY_PHRASES)
 
 
 def _is_local_ip_query(normalized: str) -> bool:
@@ -230,158 +232,8 @@ def _is_local_ip_query(normalized: str) -> bool:
     return any(phrase in normalized for phrase in ("mi ip", "ip local", "direccion ip"))
 
 
-_BATTERY_STATUS_ES = {
-    "Charging": "cargando",
-    "Discharging": "descargando",
-    "Full": "completa",
-    "Not charging": "conectada",
-}
-
-
-def _read_battery_summary() -> str:
-    power_dir = Path("/sys/class/power_supply")
-    if not power_dir.is_dir():
-        return "No se detectó batería en el sistema."
-
-    batteries = sorted(power_dir.glob("BAT*"))
-    if not batteries:
-        return "No se detectó batería en el sistema."
-
-    bat = batteries[0]
-    cap_path = bat / "capacity"
-    if not cap_path.is_file():
-        return "No se pudo leer el nivel de batería."
-
-    capacity = cap_path.read_text(encoding="utf-8").strip()
-    status_path = bat / "status"
-    status_raw = status_path.read_text(encoding="utf-8").strip() if status_path.is_file() else ""
-    status_es = _BATTERY_STATUS_ES.get(status_raw, status_raw.lower())
-    suffix = f" ({status_es})" if status_es else ""
-    return f"Batería: {capacity}%{suffix}."
-
-
-def _read_local_ip() -> str:
-    try:
-        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
-            sock.connect(("8.8.8.8", 80))
-            ip_addr = str(sock.getsockname()[0])
-            return f"IP local: {ip_addr}."
-    except OSError:
-        return "Sin conexión de red local."
-
-
-def _read_hwmon_cpu_temp() -> tuple[str, float] | None:
-    hwmon_dir = Path("/sys/class/hwmon")
-    if not hwmon_dir.is_dir():
-        return None
-
-    preferred_names = ("k10temp", "coretemp", "zenpower", "cpu_thermal")
-    fallback: tuple[str, float] | None = None
-    for device in sorted(hwmon_dir.glob("hwmon*")):
-        name_file = device / "name"
-        if not name_file.is_file():
-            continue
-        try:
-            sensor_name = name_file.read_text(encoding="utf-8").strip()
-        except OSError:
-            continue
-        temp_file = device / "temp1_input"
-        if not temp_file.is_file():
-            continue
-        try:
-            temp_c = int(temp_file.read_text(encoding="utf-8").strip()) / 1000.0
-        except (ValueError, OSError):
-            continue
-        if not (0.0 < temp_c < 130.0):
-            continue
-        if sensor_name in preferred_names:
-            return (sensor_name, temp_c)
-        if fallback is None:
-            fallback = (sensor_name, temp_c)
-    return fallback
-
-
-def _read_cpu_temp() -> str | None:
-    thermal_dir = Path("/sys/class/thermal")
-    preferred: tuple[str, float] | None = None
-    fallback: tuple[str, float] | None = None
-    if thermal_dir.is_dir():
-        for zone in sorted(thermal_dir.glob("thermal_zone*")):
-            temp_file = zone / "temp"
-            if not temp_file.is_file():
-                continue
-            try:
-                temp_c = int(temp_file.read_text(encoding="utf-8").strip()) / 1000.0
-            except (ValueError, OSError):
-                continue
-            if not (0.0 < temp_c < 130.0):
-                continue
-            type_file = zone / "type"
-            zone_type = type_file.read_text(encoding="utf-8").strip() if type_file.is_file() else zone.name
-            if zone_type in ("x86_pkg_temp", "TCPU", "acpitz"):
-                preferred = (zone_type, temp_c)
-                break
-            if fallback is None:
-                fallback = (zone_type, temp_c)
-
-    chosen = preferred or _read_hwmon_cpu_temp() or fallback
-    if chosen is None:
-        return None
-    return f"Temperatura CPU ({chosen[0]}): {chosen[1]:.1f}°C."
-
-
-_BIN_OPS: dict[type[ast.operator], Callable[[float, float], float]] = {
-    ast.Add: operator.add,
-    ast.Sub: operator.sub,
-    ast.Mult: operator.mul,
-    ast.Div: operator.truediv,
-    ast.FloorDiv: operator.floordiv,
-    ast.Mod: operator.mod,
-    ast.Pow: operator.pow,
-}
-_UNARY_OPS: dict[type[ast.unaryop], Callable[[float], float]] = {
-    ast.UAdd: operator.pos,
-    ast.USub: operator.neg,
-}
-
-
-def _eval_math_node(node: ast.AST) -> float:
-    if isinstance(node, ast.Expression):
-        return _eval_math_node(node.body)
-    if isinstance(node, ast.Constant) and isinstance(node.value, (int, float)) and not isinstance(node.value, bool):
-        return float(node.value)
-    if isinstance(node, ast.UnaryOp) and type(node.op) in _UNARY_OPS:
-        return float(_UNARY_OPS[type(node.op)](_eval_math_node(node.operand)))
-    if isinstance(node, ast.BinOp) and type(node.op) in _BIN_OPS:
-        left = _eval_math_node(node.left)
-        right = _eval_math_node(node.right)
-        if isinstance(node.op, ast.Pow) and abs(right) > 100:
-            raise ValueError("Exponent too large")
-        return float(_BIN_OPS[type(node.op)](left, right))
-    raise ValueError("Unsupported expression")
-
-
-def _try_calculate(user_input: str) -> str | None:
-    stripped = user_input.strip().lstrip("¿").rstrip("?").strip()
-    decomposed = unicodedata.normalize("NFD", stripped)
-    plain = "".join(ch for ch in decomposed if unicodedata.category(ch) != "Mn")
-    expr = _CALC_PREFIX.sub("", plain).strip()
-    if not expr or not _MATH_EXPR.match(expr):
-        return None
-    if not any(op in expr for op in ("+", "-", "*", "/", "%")):
-        return None
-    try:
-        tree = ast.parse(expr, mode="eval")
-        value = _eval_math_node(tree)
-    except (SyntaxError, ValueError, ZeroDivisionError, OverflowError):
-        return None
-
-    if value.is_integer():
-        return f"Resultado: {int(value)}."
-    return f"Resultado: {value:.6g}."
-
-
 MediaHandler = Callable[[str, int | None], str]
+ClipboardHandler = Callable[[str, str | None], str]
 
 
 def _parse_media_command(normalized: str) -> tuple[str, int | None] | None:
@@ -432,9 +284,6 @@ def _parse_brightness_command(normalized: str) -> tuple[str, int | None] | None:
         return ("set", int(set_match.group(1)))
 
     return None
-
-
-ClipboardHandler = Callable[[str, str | None], str]
 
 
 class LocalFastPath(BaseFastPath):
@@ -498,6 +347,9 @@ class LocalFastPath(BaseFastPath):
             return None
 
         words = normalized.split()
+        if route.intent.startswith("sys_") and _is_explanatory_query(normalized, words):
+            return None
+
         if route.intent == "sys_ip":
             if any(word in _IP_EXCLUDED_WORDS for word in words):
                 return None
