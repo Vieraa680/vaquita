@@ -1,3 +1,4 @@
+from pathlib import Path
 from unittest.mock import MagicMock
 
 from vaquita.core.agent import VaquitaAgent, build_system_prompt
@@ -504,10 +505,10 @@ def test_agent_tool_selector_prunes_agenda_media_files_and_spanish_cues() -> Non
     assert mock_provider.generate.call_args.kwargs["tools"] is not None
 
 
-def test_agent_refreshes_profile_context_dynamically_between_turns() -> None:
+def test_agent_refreshes_profile_context_dynamically_between_turns(tmp_path: Path) -> None:
     from vaquita.memory import UserProfileStore
 
-    profile = UserProfileStore(path=None)
+    profile = UserProfileStore(path=tmp_path / "profile.json")
     mock_provider = MagicMock()
     mock_provider.generate.return_value = LLMResponse(text="Ok")
 

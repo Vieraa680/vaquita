@@ -448,7 +448,7 @@ def test_main_install_service_flag(capsys: pytest.CaptureFixture[str], tmp_path:
     with patch("vaquita.infrastructure.systemd.install_user_service", return_value=unit) as mock_install:
         code = main(["--install-service", "--port", "8899"])
     assert code == 0
-    mock_install.assert_called_once_with(host="127.0.0.1", port=8899)
+    mock_install.assert_called_once_with(host="127.0.0.1", port=8899, listen=False, speak=False)
     assert "Installed and enabled" in capsys.readouterr().out
 
     with patch(
