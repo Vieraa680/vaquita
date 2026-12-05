@@ -47,6 +47,7 @@ def _is_sensitive_secret_path(target: Path) -> bool:
         home / ".gnupg",
         home / ".config" / "vaquita" / ".env",
         home / ".config" / "vaquita" / "daemon.token",
+        home / ".config" / "vaquita" / "spotify_tokens.json",
     )
     for sensitive in sensitive_user_paths:
         if resolved == sensitive or sensitive in resolved.parents:
