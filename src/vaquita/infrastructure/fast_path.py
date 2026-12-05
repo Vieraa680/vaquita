@@ -113,6 +113,24 @@ _CLIPBOARD_WRITE_COLON_RE = re.compile(
     r"^(?:copi[aá]|copiar)\s+(?:al|en\s+el)\s+portapapeles\s*:\s*(.+)$",
     re.IGNORECASE | re.DOTALL,
 )
+_SPOTIFY_NOW_PLAYING_RE = re.compile(
+    r"^(?:que\s+(?:esta\s+sonando|suena)(?:\s+en\s+spotify)?|estado\s+de\s+spotify|spotify\s+status)$"
+)
+_SPOTIFY_DEVICES_RE = re.compile(
+    r"^(?:(?:ver|lista|listar|mostrame|muestrame|cuales\s+son\s+los)\s+)?dispositivos\s+(?:de\s+)?spotify$"
+)
+_SPOTIFY_PAUSE_RE = re.compile(
+    r"^(?:pausa|pausar)\s+(?:en\s+|el\s+|la\s+musica\s+en\s+)?spotify(?:\s+(?:en\s+(?:la\s+)?)?(tv|tele|televisor|smart\s+tv|pc))?$"
+)
+_SPOTIFY_PLAY_RE = re.compile(
+    r"^(?:reproduce|reproduci|reproducir|pon\s+play\s+en|reanuda|reanudar)\s+spotify(?:\s+(?:en\s+(?:la\s+)?)?(tv|tele|televisor|smart\s+tv|pc))?$"
+)
+_SPOTIFY_NEXT_RE = re.compile(
+    r"^(?:siguiente(?:\s+(?:cancion|tema))?\s+en\s+spotify|pasa\s+de\s+tema\s+en\s+spotify)$"
+)
+_SPOTIFY_PREV_RE = re.compile(
+    r"^(?:(?:cancion|tema)\s+anterior\s+en\s+spotify|anterior\s+en\s+spotify)$"
+)
 
 _WEEKDAYS_ES = (
     "lunes",
@@ -234,6 +252,25 @@ def _is_local_ip_query(normalized: str) -> bool:
 
 MediaHandler = Callable[[str, int | None], str]
 ClipboardHandler = Callable[[str, str | None], str]
+SpotifyHandler = Callable[[str, str | None], str]
+
+
+def _parse_spotify_command(normalized: str) -> tuple[str, str | None] | None:
+    if _SPOTIFY_DEVICES_RE.match(normalized):
+        return ("devices", None)
+    if "spotify" in normalized and _SPOTIFY_NOW_PLAYING_RE.match(normalized):
+        return ("now_playing", None)
+    pause_match = _SPOTIFY_PAUSE_RE.match(normalized)
+    if pause_match:
+        return ("pause", pause_match.group(1))
+    play_match = _SPOTIFY_PLAY_RE.match(normalized)
+    if play_match:
+        return ("play", play_match.group(1))
+    if _SPOTIFY_NEXT_RE.match(normalized):
+        return ("next", None)
+    if _SPOTIFY_PREV_RE.match(normalized):
+        return ("previous", None)
+    return None
 
 
 def _parse_media_command(normalized: str) -> tuple[str, int | None] | None:
@@ -294,10 +331,21 @@ class LocalFastPath(BaseFastPath):
         media_handler: MediaHandler | None = None,
         brightness_handler: MediaHandler | None = None,
         clipboard_handler: ClipboardHandler | None = None,
+        spotify_handler: SpotifyHandler | None = None,
     ) -> None:
         self._media_handler = media_handler
         self._brightness_handler = brightness_handler
         self._clipboard_handler = clipboard_handler
+        self._spotify_handler = spotify_handler
+
+    def _try_spotify(self, normalized: str) -> str | None:
+        if self._spotify_handler is None:
+            return None
+        parsed = _parse_spotify_command(normalized)
+        if parsed is None:
+            return None
+        action, device = parsed
+        return self._spotify_handler(action, device)
 
     def _try_media(self, normalized: str) -> str | None:
         if self._media_handler is None:
@@ -371,7 +419,7 @@ class LocalFastPath(BaseFastPath):
         if route.intent == "sys_uptime":
             return _read_uptime_summary()
         if route.intent == "sys_media":
-            return self._try_media(normalized)
+            return self._try_spotify(normalized) or self._try_media(normalized)
         return None
 
     def _match_patterns(self, normalized: str) -> str | None:
@@ -401,6 +449,10 @@ class LocalFastPath(BaseFastPath):
 
         if _TEMP_PATTERNS.match(normalized):
             return _read_cpu_temp()
+
+        spotify_reply = self._try_spotify(normalized)
+        if spotify_reply is not None:
+            return spotify_reply
 
         media_reply = self._try_media(normalized)
         if media_reply is not None:

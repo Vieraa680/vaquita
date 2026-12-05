@@ -9,6 +9,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
+from vaquita.infrastructure.spotify import DEFAULT_SPOTIFY_TOKEN_PATH, SpotifyTokenStore
 from vaquita.infrastructure.voice import LocalSpeechSynthesizer
 from vaquita.infrastructure.vosk_wake import DEFAULT_MODELS_DIR, DEFAULT_VOSK_MODEL_NAME
 from vaquita.interface.server import DEFAULT_DAEMON_TOKEN_PATH, read_daemon_token
@@ -210,10 +211,26 @@ def run_doctor(host: str, port: int) -> int:
         ("Clipboard", ("wl-copy", "xclip", "xsel")),
         ("Desktop open", ("xdg-open",)),
         ("Notifications", ("notify-send",)),
+        ("Android TV bridge", ("adb",)),
         ("Desktop HUD binary", ("vaquita-desktop",)),
     ]
     for label, bins in tool_groups:
         found = _find_any(bins)
         print(f"[{'OK' if found else 'INFO'}] {label}: {found or f'missing ({', '.join(bins)})'}")
+
+    spotify_client = bool(os.getenv("SPOTIFY_CLIENT_ID", "").strip())
+    spotify_tokens = SpotifyTokenStore(DEFAULT_SPOTIFY_TOKEN_PATH).load()
+    if spotify_client and spotify_tokens is not None:
+        print("[OK] Spotify Connect: authorized")
+    elif spotify_client:
+        print("[INFO] Spotify Connect: SPOTIFY_CLIENT_ID set (run 'vaquita --spotify-login')")
+    else:
+        print("[INFO] Spotify Connect: not configured (set SPOTIFY_CLIENT_ID)")
+
+    tv_host = os.getenv("VAQUITA_ANDROID_TV_HOST", "").strip()
+    if tv_host:
+        print(f"[OK] Android TV host: {tv_host}")
+    else:
+        print("[INFO] Android TV host: not configured (set VAQUITA_ANDROID_TV_HOST)")
 
     return 0 if provider_ok else 1

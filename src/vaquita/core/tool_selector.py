@@ -11,11 +11,13 @@ _MEMORY_CUE_RE = re.compile(
 )
 _MEMORY_TOOL_NAMES = frozenset({"remember_fact", "save_episode", "recall_memory"})
 _REMINDER_TOOL_NAMES = frozenset({"set_reminder", "list_reminders", "cancel_reminder"})
-_MEDIA_TOOL_NAMES = frozenset({"media_control"})
+_MEDIA_TOOL_NAMES = frozenset({"media_control", "spotify_control"})
+_DOMOTICA_TOOL_NAMES = frozenset({"spotify_control", "android_tv_control"})
 _FILE_TOOL_NAMES = frozenset({"read_file", "search_files", "write_file", "edit_file", "bash"})
 _DESKTOP_TOOL_NAMES = frozenset({"clipboard", "open_target", "brightness_control"})
 _INTENT_TOOL_ALLOWLIST: dict[str, frozenset[str]] = {
     "agenda": _REMINDER_TOOL_NAMES,
+    "domotica": _DOMOTICA_TOOL_NAMES,
     "sys_media": _MEDIA_TOOL_NAMES,
     "sys_files": _FILE_TOOL_NAMES,
     "sys_desktop": _DESKTOP_TOOL_NAMES,
@@ -113,6 +115,47 @@ _DOMAIN_TOOL_GROUPS: tuple[tuple[frozenset[str], frozenset[str]], ...] = (
     (
         frozenset({"brightness_control"}),
         frozenset({"brillo", "pantalla", "luminosidad", "backlight", "brightness"}),
+    ),
+    (
+        frozenset({"spotify_control"}),
+        frozenset(
+            {
+                "spotify",
+                "playlist",
+                "artista",
+                "album",
+                "cola",
+                "queue",
+                "dispositivos",
+                "devices",
+                "transfer",
+                "transfiere",
+                "pasa",
+            }
+        ),
+    ),
+    (
+        frozenset({"android_tv_control"}),
+        frozenset(
+            {
+                "tv",
+                "tele",
+                "televisor",
+                "smart",
+                "chromecast",
+                "youtube",
+                "netflix",
+                "stremio",
+                "twitch",
+                "apaga",
+                "apagar",
+                "prende",
+                "prender",
+                "enciende",
+                "encender",
+                "desperta",
+            }
+        ),
     ),
 )
 _TOOL_KEYWORD_STOPWORDS = frozenset(

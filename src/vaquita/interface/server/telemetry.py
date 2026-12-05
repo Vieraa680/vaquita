@@ -53,3 +53,7 @@ def close_agent_provider(agent: object | None, seen: set[int] | None = None) -> 
     if agent is None:
         return
     close_resource(getattr(agent, "provider", None), seen=seen)
+    tools_map = getattr(agent, "_tools_map", None)
+    if isinstance(tools_map, dict):
+        for tool in tools_map.values():
+            close_resource(tool, seen=seen)

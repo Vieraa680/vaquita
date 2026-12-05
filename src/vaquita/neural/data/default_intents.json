@@ -89,6 +89,11 @@
   {"text": "sube la temperatura del aire acondicionado", "intent": "domotica"},
   {"text": "baja el termostato a veinte grados", "intent": "domotica"},
   {"text": "cierra las persianas de la sala", "intent": "domotica"},
+  {"text": "prende la tele del living", "intent": "domotica"},
+  {"text": "apaga la smart tv", "intent": "domotica"},
+  {"text": "abri spotify en la tele", "intent": "domotica"},
+  {"text": "abre youtube en el televisor", "intent": "domotica"},
+  {"text": "turn off the smart tv", "intent": "domotica"},
 
   {"text": "agrega una alarma a las ocho", "intent": "agenda"},
   {"text": "recuerdame la reunion de manana", "intent": "agenda"},
@@ -108,6 +113,10 @@
   {"text": "pon el volumen al cincuenta por ciento", "intent": "sys_media"},
   {"text": "pause the music", "intent": "sys_media"},
   {"text": "turn up the volume", "intent": "sys_media"},
+  {"text": "pon spotify en la tele", "intent": "sys_media"},
+  {"text": "pausa spotify en la smart tv", "intent": "sys_media"},
+  {"text": "que esta sonando en spotify", "intent": "sys_media"},
+  {"text": "play rock playlist on spotify", "intent": "sys_media"},
 
   {"text": "lee el archivo readme", "intent": "sys_files"},
   {"text": "mostrame el contenido de este archivo", "intent": "sys_files"},

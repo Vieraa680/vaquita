@@ -95,6 +95,7 @@ def build_agent(
     enable_file_tools: bool = True,
     enable_media_tools: bool = True,
     enable_desktop_tools: bool = True,
+    enable_domotica_tools: bool = True,
     confirm_fn: Callable[[str], bool] | None = None,
     reminder_store: object | None = None,
     router: object | None = None,
@@ -127,6 +128,7 @@ def build_agent(
         enable_file_tools=enable_file_tools,
         enable_media_tools=enable_media_tools,
         enable_desktop_tools=enable_desktop_tools,
+        enable_domotica_tools=enable_domotica_tools,
     )
 
 
@@ -380,6 +382,16 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Delete a persisted daemon conversation session by ID.",
     )
     parser.add_argument(
+        "--spotify-login",
+        action="store_true",
+        help="Authorize Vaquita with Spotify Connect via OAuth 2.0 PKCE.",
+    )
+    parser.add_argument(
+        "--spotify-logout",
+        action="store_true",
+        help="Remove saved local Spotify OAuth tokens.",
+    )
+    parser.add_argument(
         "--hud",
         "--toggle",
         dest="hud",
@@ -490,6 +502,27 @@ def main(argv: Sequence[str] | None = None) -> int:
         from vaquita.interface.ops import run_session_delete
 
         return run_session_delete(host=args.host, port=args.port, session_id=args.delete_session)
+
+    if args.spotify_login:
+        from vaquita.core.domotica import SpotifyAuthError
+        from vaquita.infrastructure.spotify import run_pkce_login
+
+        try:
+            run_pkce_login()
+        except SpotifyAuthError as exc:
+            print(f"Error: {exc}", file=sys.stderr)
+            return 1
+        print("[spotify] Autorización completada y guardada en ~/.config/vaquita/spotify_tokens.json.")
+        return 0
+
+    if args.spotify_logout:
+        from vaquita.infrastructure.spotify import SpotifyTokenStore
+
+        if SpotifyTokenStore().clear():
+            print("[spotify] Tokens locales eliminados.")
+        else:
+            print("[spotify] No había tokens guardados.")
+        return 0
 
     if args.install_service:
         from vaquita.infrastructure.systemd import SystemdServiceError, install_user_service

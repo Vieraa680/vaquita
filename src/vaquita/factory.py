@@ -5,6 +5,7 @@ from pathlib import Path
 import sys
 
 from vaquita.core.agent import VaquitaAgent, build_system_prompt
+from vaquita.core.domotica import BaseSpotifyController, BaseTVController, TVControlError
 from vaquita.core.fast_path import BaseFastPath
 from vaquita.core.notifications import BaseNotifier
 from vaquita.core.providers import (
@@ -23,10 +24,16 @@ from vaquita.core.voice import (
     TranscriptionError,
     WakeWordModelError,
 )
+from vaquita.infrastructure.android_tv import AndroidTVController
 from vaquita.infrastructure.fast_path import LocalFastPath
 from vaquita.infrastructure.host import detect_host
 from vaquita.infrastructure.notifications import LinuxDesktopNotifier
 from vaquita.infrastructure.openai_compat import OpenAICompatibleProvider
+from vaquita.infrastructure.spotify import (
+    DEFAULT_SPOTIFY_TOKEN_PATH,
+    SpotifyConnectClient,
+    SpotifyTokenStore,
+)
 from vaquita.infrastructure.voice import (
     GroqAudioTranscriber,
     LocalAudioRecorder,
@@ -44,6 +51,7 @@ from vaquita.memory import (
     UserProfileStore,
 )
 from vaquita.neural.router import NeuralIntentRouter
+from vaquita.tools.android_tv import AndroidTVControlTool
 from vaquita.tools.base import BaseTool
 from vaquita.tools.bash import BashTool
 from vaquita.tools.desktop import (
@@ -70,6 +78,7 @@ from vaquita.tools.reminders import (
     SQLiteReminderStore,
     SetReminderTool,
 )
+from vaquita.tools.spotify import SpotifyControlTool
 
 
 def create_router(
@@ -287,13 +296,42 @@ def create_provider(
     return primary
 
 
+def create_spotify_controller(
+    client_id: str | None = None,
+    token_path: Path | str | None = None,
+    default_device: str | None = None,
+) -> BaseSpotifyController | None:
+    resolved_client = (client_id or os.getenv("SPOTIFY_CLIENT_ID") or "").strip()
+    resolved_token_path = Path(token_path) if token_path is not None else DEFAULT_SPOTIFY_TOKEN_PATH
+    if not resolved_client and not resolved_token_path.is_file():
+        return None
+    return SpotifyConnectClient(
+        client_id=resolved_client or None,
+        token_store=SpotifyTokenStore(path=resolved_token_path),
+        default_device=default_device,
+    )
+
+
+def create_android_tv_controller(host: str | None = None) -> BaseTVController | None:
+    raw_host = host if host is not None else os.getenv("VAQUITA_ANDROID_TV_HOST", "")
+    if not raw_host or not raw_host.strip():
+        return None
+    try:
+        return AndroidTVController(host=raw_host)
+    except TVControlError:
+        return None
+
+
 def create_fast_path(
     enable_media_tools: bool = False,
     enable_desktop_tools: bool = False,
+    spotify_controller: BaseSpotifyController | None = None,
+    tv_controller: BaseTVController | None = None,
 ) -> BaseFastPath:
     media_handler: Callable[[str, int | None], str] | None = None
     brightness_handler: Callable[[str, int | None], str] | None = None
     clipboard_handler: Callable[[str, str | None], str] | None = None
+    spotify_handler: Callable[[str, str | None], str] | None = None
     if enable_media_tools:
         media_tool = MediaControlTool()
 
@@ -301,6 +339,13 @@ def create_fast_path(
             return media_tool.execute(action=action, value=value)
 
         media_handler = _handle_media
+    if spotify_controller is not None:
+        spotify_tool = SpotifyControlTool(spotify_controller, tv_controller=tv_controller)
+
+        def _handle_spotify(action: str, device: str | None) -> str:
+            return spotify_tool.execute(action=action, device=device)
+
+        spotify_handler = _handle_spotify
     if enable_desktop_tools:
         brightness_tool = BrightnessControlTool()
         clipboard_tool = ClipboardTool()
@@ -317,6 +362,7 @@ def create_fast_path(
         media_handler=media_handler,
         brightness_handler=brightness_handler,
         clipboard_handler=clipboard_handler,
+        spotify_handler=spotify_handler,
     )
 
 
@@ -345,6 +391,9 @@ def create_agent(
     enable_file_tools: bool = False,
     enable_media_tools: bool = False,
     enable_desktop_tools: bool = False,
+    enable_domotica_tools: bool = False,
+    spotify_controller: BaseSpotifyController | None = None,
+    tv_controller: BaseTVController | None = None,
 ) -> VaquitaAgent:
     resolved_provider = provider or create_provider(provider_name=provider_name)
     resolved_confirm = None if auto_approve else confirm_fn
@@ -356,6 +405,14 @@ def create_agent(
             resolved_profile = create_profile_store()
         if resolved_episodic is None:
             resolved_episodic = create_episodic_memory()
+
+    resolved_spotify = spotify_controller
+    resolved_tv = tv_controller
+    if enable_domotica_tools:
+        if resolved_spotify is None:
+            resolved_spotify = create_spotify_controller()
+        if resolved_tv is None:
+            resolved_tv = create_android_tv_controller()
 
     if tools is not None:
         resolved_tools = list(tools)
@@ -398,6 +455,10 @@ def create_agent(
                     BrightnessControlTool(),
                 ]
             )
+        if resolved_spotify is not None:
+            resolved_tools.append(SpotifyControlTool(resolved_spotify, tv_controller=resolved_tv))
+        if resolved_tv is not None:
+            resolved_tools.append(AndroidTVControlTool(resolved_tv, confirm_fn=resolved_confirm))
 
     if system_prompt is not None:
         resolved_system_prompt = system_prompt
@@ -415,6 +476,8 @@ def create_agent(
         resolved_fast_path = create_fast_path(
             enable_media_tools=enable_media_tools,
             enable_desktop_tools=enable_desktop_tools,
+            spotify_controller=resolved_spotify,
+            tv_controller=resolved_tv,
         )
 
     return VaquitaAgent(
